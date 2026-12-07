@@ -38,6 +38,7 @@ def check(directory):
             summary = (directory / "summary.txt").read_text()
             assert "TLS handshakes: 1 full, 0 resumed, 0 failed, 0 unfinished" in summary, summary
             assert "TLS handshake latency (us): p50 " in summary, summary
+            assert "(1 observation)" in summary, summary
             assert f"group {group}".upper() in summary.upper(), summary
             if group == GROUPS[0]:
                 source = Path(__file__).resolve().with_name("data-import-2-keys.txt")
@@ -48,7 +49,7 @@ def check(directory):
                     assert data["TLS"]["openssl_runtime_version"], data["TLS"]
             for interval, count in [(0, 1), (3, 4)]:
                 options = ["--reconnect-interval", str(interval)] if interval else []
-                data, _ = run(directory, port, group, *options)
+                data, _ = run(directory, port, group, "--out-file", "summary.txt", *options)
                 tls = data["TLS"]
                 stats = tls["handshakes"]
                 assert data["configuration"]["tls_groups"] == group
@@ -57,9 +58,15 @@ def check(directory):
                 assert (stats["full"], stats["resumed"], stats["failed"], stats["unfinished"]) == (count, 0, 0, 0), stats
                 assert base64.b64decode(stats["latency_us_hdr"], validate=True)
                 assert stats["p50_us"] > 0
-            data, _ = run(directory, port, other, success=False)
+                samples = "1 observation" if count == 1 else f"{count} observations"
+                line = (f"TLS handshake latency (us): p50 {stats['p50_us']}, p99 {stats['p99_us']}, "
+                        f"p99.9 {stats['p99_9_us']} ({samples})")
+                assert line in (directory / "summary.txt").read_text().splitlines()
+            data, _ = run(directory, port, other, "--out-file", "summary.txt", success=False)
             stats = data["TLS"]["handshakes"]
             assert stats["failed"] == 1 and stats["full"] == stats["resumed"] == 0, stats
+            assert not {"p50_us", "p99_us", "p99_9_us"}.intersection(stats), stats
+            assert "TLS handshake latency (us): 0 observations" in (directory / "summary.txt").read_text().splitlines()
             data, _ = run(directory, port, f"{other}:{group}")
             assert data["TLS"]["negotiated_group"].upper() == group.upper()
             for invalid in ("X25519:no_such_group", "?X25519", "default", "-X25519", "X25519:"):

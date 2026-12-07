@@ -5417,16 +5417,20 @@ static void print_tls_summary(FILE *out, json_handler *json, const benchmark_con
         json->write_obj("failed", "%llu", failed);
         json->write_obj("unfinished", "%llu", unfinished);
     }
-    if (stats.latency->total_count) {
+    const long long observations = hdr_total_count(stats.latency);
+    if (observations) {
         const long long p50 = hdr_value_at_percentile(stats.latency, 50);
         const long long p99 = hdr_value_at_percentile(stats.latency, 99);
         const long long p999 = hdr_value_at_percentile(stats.latency, 99.9);
-        fprintf(out, "TLS handshake latency (us): p50 %lld, p99 %lld, p99.9 %lld\n", p50, p99, p999);
+        fprintf(out, "TLS handshake latency (us): p50 %lld, p99 %lld, p99.9 %lld (%lld observation%s)\n", p50, p99,
+                p999, observations, observations == 1 ? "" : "s");
         if (json) {
             json->write_obj("p50_us", "%lld", p50);
             json->write_obj("p99_us", "%lld", p99);
             json->write_obj("p99_9_us", "%lld", p999);
         }
+    } else {
+        fprintf(out, "TLS handshake latency (us): 0 observations\n");
     }
     if (json) {
         char *encoded = NULL;

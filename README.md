@@ -577,25 +577,58 @@ the reconnect workload for tail comparisons. Client and server share a host
 in this example, so use measurements from the deployment of interest for
 capacity planning.
 
+### Redis Cluster
+
+To compare the cost of opening a connection pool across three Redis Cluster
+primaries, run the following command with a TLS-enabled `redis-cli` on your PATH.
+
+```sh
+python3 scripts/compare_tls_groups.py --memtier ./memtier_benchmark \
+  --shards 3 --requests 1000 --output-dir tls-comparison-cluster
+```
+
+The cluster workload routes sequential-key GETs across an empty cluster, so
+each GET is a miss. Compare throughput between TLS groups within that
+workload. The script checks each server's GET count and saves those counts
+alongside memtier's raw JSON. Each client sends the same total number of requests
+regardless of shard count.
+
+With a fresh pool and primary-only routing, each logical client opens one
+TLS connection per primary. Four clients on three shards therefore produce
+**12 handshake observations** per group, compared with four on a standalone
+server. The seed is one of the primaries and its connection is reused after
+slot discovery. Connections to different shards can open concurrently, so the
+observation count scales with shard count while the percentile describes one
+handshake. Use the standalone example for per-request reconnects.
+
+### Example measurements
+
 In a separate ARM64 Linux loopback measurement using the default SET/GET mix,
 Redis 8.8.0 and OpenSSL 3.5.7, we observed the following medians across six
 three-second runs per configuration (one worker, four clients, pipeline depth
-one). Each reconnect run recorded
-at least 6,670 full handshakes. The percentile columns are medians of the six
-run percentiles. [Benchmark details](https://github.com/redis/memtier_benchmark/pull/912)
+one). Each reconnect run recorded at least 6,670 full handshakes. The
+percentile columns are medians of the six run percentiles. [Benchmark details](https://github.com/redis/memtier_benchmark/pull/912)
 
 | TLS 1.3 group | Persistent ops/s | Reconnect ops/s | Reconnect handshake p50 | Reconnect handshake p99 |
 | --- | ---: | ---: | ---: | ---: |
 | X25519 | 201,951 | 2,418 | 1.16 ms | 1.61 ms |
 | X25519MLKEM768 | 203,117 | 2,229 | 1.28 ms | 1.68 ms |
 
+### Reading the handshake summary
+
+This example summarizes 400 successful TLS handshakes.
+
+```text
+TLS handshake latency (us): p50 1282, p99 2553, p99.9 4915 (400 observations)
+```
+
 Every TLS run prints handshake statistics in the results summary (stdout or
 `--out-file`). Timing starts after the transport connects and ends when TLS
-completes, before Redis setup. Successful handshakes populate the latency
-histogram in microseconds. The counters cover all runs and any data verification
-connections. A TLS error after the handshake starts counts as failed, a TCP
-refusal contributes no handshake, and a handshake still in progress at shutdown
-counts as unfinished.
+completes, before Redis setup. The percentile line gives the number of successful
+handshake timings in the histogram and reports their latency in microseconds.
+The counters cover all runs and any data verification connections. A TLS error
+after the handshake starts counts as failed, a TCP refusal contributes no
+handshake, and a handshake still in progress at shutdown counts as unfinished.
 
 JSON output adds a compressed HDR histogram in `TLS.handshakes.latency_us_hdr`.
 The negotiated version, cipher and group describe the first successful

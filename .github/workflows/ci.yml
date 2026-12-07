@@ -64,7 +64,7 @@ jobs:
     - name: Install OpenSSL 3.5 and Redis test dependencies
       run: |
         apt-get update
-        apt-get install -y --no-install-recommends build-essential autoconf automake pkg-config libevent-dev libssl-dev zlib1g-dev libpcre2-dev openssl redis-server python3
+        apt-get install -y --no-install-recommends build-essential autoconf automake pkg-config libevent-dev libssl-dev zlib1g-dev libpcre2-dev openssl redis-server redis-tools python3
     - name: Exercise strict classical and hybrid offers
       run: |
         autoreconf -if
@@ -72,6 +72,7 @@ jobs:
         make -j2
         python3 tests/check_tls_groups.py
         python3 scripts/compare_tls_groups.py --memtier ./memtier_benchmark --requests 10 --output-dir tls-comparison
+        python3 scripts/compare_tls_groups.py --memtier ./memtier_benchmark --shards 3 --requests 100 --output-dir tls-cluster-comparison
 
   smoketest-build-distros:
     runs-on: ubuntu-latest
