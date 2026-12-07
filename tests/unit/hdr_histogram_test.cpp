@@ -26,6 +26,7 @@
 
 #include "latency_histogram.h"
 #include "latency_percentiles.h"
+#include "tls_handshake_stats.h"
 #include "run_stats_types.h"
 #include "deps/hdr_histogram/hdr_histogram_log.h"
 
@@ -204,9 +205,41 @@ static void test_summary_scratch_reuse()
     CHECK(stats.summarized_quantile_values.empty());
 }
 
+// Use fixed timings that lie inside an HDR bucket rather than on its upper
+// boundary. The exact maximum also survives the histogram's range cap.
+static void test_exact_tls_maximum()
+{
+    tls_handshake_stats stats;
+    const bool ready = stats.init();
+    CHECK(ready);
+    if (!ready) return;
+    CHECK(stats.max_us == -1);
+    stats.record_outcome(true, false, false, 1234567);
+    CHECK(stats.max_us == 1234567);
+    CHECK(hdr_value_at_percentile(stats.latency, 100) > stats.max_us);
+
+    const int64_t over_range = 9000000000LL;
+    stats.record_outcome(true, false, true, over_range);
+    stats.record_outcome(false, false, true, over_range + 1);
+    CHECK(stats.max_us == over_range);
+    CHECK(hdr_value_at_percentile(stats.latency, 100) < stats.max_us);
+
+    tls_handshake_interval slot;
+    CHECK(slot.record(1234567, false));
+    CHECK(slot.record(123456, true));
+    CHECK(slot.max_us == 1234567);
+    CHECK(slot.repeat_max_us == 123456);
+    CHECK(hdr_value_at_percentile(slot.repeat_latency, 100) > slot.repeat_max_us);
+    slot.reset(1);
+    CHECK(slot.max_us == -1 && slot.repeat_max_us == -1);
+    CHECK(slot.record(0, true));
+    CHECK(slot.max_us == 0 && slot.repeat_max_us == 0);
+}
+
 int main()
 {
     test_clamping();
+    test_exact_tls_maximum();
     test_atomic_recording();
     test_codec_and_percentiles();
     test_batched_scalar_compatibility();

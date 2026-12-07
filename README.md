@@ -622,7 +622,7 @@ comparison script. The default list gives the following output for a run
 with 400 successful handshakes.
 
 ```text
-TLS handshake latency (us): p50 1282, p99 2553, p99.9 N/A (400 observations)
+TLS handshake latency (us): p50 1239, p99 1775, p99.9 N/A, max 2907 (400 observations)
 ```
 
 At p99.9, the upper tail is 0.1% of the samples. With 400 handshakes, that
@@ -630,7 +630,11 @@ tail represents 0.4 observations. Memtier reports `N/A` until the sample
 count reaches 1,000. The minimum is 100 for p99, 10,000 for p99.99 and
 100,000 for p99.999. At the minimum, one observation represents the entire
 upper tail. Collect more samples across repeated runs for a stable estimate.
-If you want the observed maximum even in a small run, request p100.
+The summary always includes the longest successful handshake in microseconds,
+even for a single observation. JSON records this as `max_us`, with `null`
+for an empty row. The maximum uses the original timing. A requested p100
+comes from the range-limited HDR histogram and can differ from the raw
+maximum because of histogram rounding or capping.
 
 Every TLS run reports handshake counters and latency in microseconds. Timing
 starts after TCP connects and ends when TLS completes, before Redis setup.

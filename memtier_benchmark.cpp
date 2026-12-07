@@ -4254,6 +4254,11 @@ static std::vector<tls_percentile_result> tls_percentiles(const hdr_histogram *h
     return result;
 }
 
+static std::string tls_max_text(int64_t max_us)
+{
+    return max_us < 0 ? "max N/A" : "max " + std::to_string(max_us);
+}
+
 static std::vector<std::string> tls_percentile_text(const hdr_histogram *histogram,
                                                     const std::vector<double> &quantiles)
 {
@@ -4264,7 +4269,7 @@ static std::vector<std::string> tls_percentile_text(const hdr_histogram *histogr
 }
 
 static void print_tls_latency(FILE *out, json_handler *json, const std::vector<double> &quantiles,
-                              const hdr_histogram *histogram, const char *label)
+                              const hdr_histogram *histogram, int64_t max_us, const char *label)
 {
     const long long observations = histogram ? hdr_total_count(histogram) : 0;
     const auto results = tls_percentiles(histogram, quantiles);
@@ -4273,10 +4278,15 @@ static void print_tls_latency(FILE *out, json_handler *json, const std::vector<d
         for (size_t i = 0; i < results.size(); ++i) {
             fprintf(out, "%s%s", i ? ", " : "", results[i].text().c_str());
         }
-        fprintf(out, " (%lld observation%s)\n", observations, observations == 1 ? "" : "s");
+        fprintf(out, "%s%s (%lld observation%s)\n", results.empty() ? "" : ", ", tls_max_text(max_us).c_str(),
+                observations, observations == 1 ? "" : "s");
     }
     if (json) {
         json->write_obj("observations", "%lld", observations);
+        if (max_us < 0)
+            json->write_obj("max_us", "null");
+        else
+            json->write_obj("max_us", "%lld", static_cast<long long>(max_us));
         json->open_nesting("percentiles_us");
         for (const auto &result : results)
             result.write(json, result.label.c_str());
@@ -5064,8 +5074,9 @@ run_stats run_benchmark(int run_id, benchmark_config *cfg, object_generator *obj
                     const std::string second = tls_live_second.elapsed_second >= 0
                                                    ? " [s=" + std::to_string(tls_live_second.elapsed_second) + "]"
                                                    : " [awaiting first second]";
-                    auto append_tls_row = [&](const char *name, const hdr_histogram *histogram) {
-                        const auto entries = tls_percentile_text(histogram, quantiles);
+                    auto append_tls_row = [&](const char *name, const hdr_histogram *histogram, int64_t max_us) {
+                        auto entries = tls_percentile_text(histogram, quantiles);
+                        entries.push_back(tls_max_text(max_us));
                         const long long n = histogram ? hdr_total_count(histogram) : 0;
                         const std::string label = std::string(tag) + name + second + " n=" + std::to_string(n);
                         for (size_t j = 0; j < entries.size(); ++j) {
@@ -5073,8 +5084,9 @@ run_stats run_benchmark(int run_id, benchmark_config *cfg, object_generator *obj
                             lat_lines.back() += "  " + entries[j];
                         }
                     };
-                    append_tls_row(" TLS handshake (us)", tls_live_second.latency);
-                    append_tls_row(" TLS reconnect (us)", tls_live_second.repeat_latency);
+                    append_tls_row(" TLS handshake (us)", tls_live_second.latency, tls_live_second.max_us);
+                    append_tls_row(" TLS reconnect (us)", tls_live_second.repeat_latency,
+                                   tls_live_second.repeat_max_us);
                 }
 #endif
 
@@ -5524,10 +5536,10 @@ static void print_tls_intervals(FILE *out, json_handler *json, const benchmark_c
             json->write_obj("failed", "%llu", slot.failed);
             json->write_obj("repeat_attempts", "%llu", slot.repeat_attempts);
         }
-        print_tls_latency(out, json, cfg.print_percentiles.quantile_list, slot.latency,
+        print_tls_latency(out, json, cfg.print_percentiles.quantile_list, slot.latency, slot.max_us,
                           "    TLS handshake latency (us)");
         if (json) json->open_nesting("reconnect_latency");
-        print_tls_latency(out, json, cfg.print_percentiles.quantile_list, slot.repeat_latency,
+        print_tls_latency(out, json, cfg.print_percentiles.quantile_list, slot.repeat_latency, slot.repeat_max_us,
                           "    TLS reconnect latency (us)");
         if (json) {
             json->close_nesting();
@@ -5580,7 +5592,8 @@ static void print_tls_summary(FILE *out, json_handler *json, const benchmark_con
         json->write_obj("repeat_attempts", "%llu", stats.repeat_attempts);
         json->write_obj("successful_repeats", "%llu", stats.successful_repeats);
     }
-    print_tls_latency(out, json, cfg.print_percentiles.quantile_list, stats.latency, "TLS handshake latency (us)");
+    print_tls_latency(out, json, cfg.print_percentiles.quantile_list, stats.latency, stats.max_us,
+                      "TLS handshake latency (us)");
     if (json) {
         char *encoded = NULL;
         if (hdr_log_encode(stats.latency, &encoded) == 0) {

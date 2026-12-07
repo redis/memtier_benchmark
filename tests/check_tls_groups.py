@@ -2,6 +2,7 @@
 
 import base64
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -35,6 +36,11 @@ DEFAULT_TAILS = {"p50": 2, "p99": 100, "p99.9": 1000}
 
 
 def check_tails(row, tails):
+    maximum = row["max_us"]
+    if row["observations"]:
+        assert type(maximum) is int and maximum >= 0, row
+    else:
+        assert maximum is None, row
     values = row["percentiles_us"]
     assert list(values) == list(tails), row
     for label, minimum in tails.items():
@@ -66,6 +72,12 @@ def check_intervals(stats, repeats, tails=DEFAULT_TAILS):
         reconnect = row["reconnect_latency"]
         assert reconnect["observations"] <= min(row["repeat_attempts"], row["observations"]), row
         check_tails(reconnect, tails)
+        if reconnect["observations"]:
+            assert reconnect["max_us"] <= row["max_us"], row
+        if reconnect["observations"] == row["observations"]:
+            assert reconnect["max_us"] == row["max_us"], row
+    maxima = [row["max_us"] for row in rows if row["observations"]]
+    assert stats["max_us"] == max(maxima, default=None), stats
     for field in ("observations", "full", "resumed", "failed"):
         assert sum(r[field] for r in rows) == stats[field], (field, stats)
     assert sum(r["repeat_attempts"] for r in rows) == stats["repeat_attempts"] == repeats, rows
@@ -121,9 +133,23 @@ def check_recovery(directory, port):
     assert first["reconnect_latency"]["observations"] == 0
     assert replacement["reconnect_latency"]["percentiles_us"] == replacement["percentiles_us"]
     for label in ("TLS handshake (us)", "TLS reconnect (us)"):
-        rows = [line for line in stderr.splitlines() if label + " [s=" in line]
-        assert rows and all("p99.99 N/A" in row for row in rows), rows
-        assert any("n=0" in row and "p100 N/A" in row for row in rows), rows
+        frames = {}
+        for line in stderr.splitlines():
+            match = re.search(re.escape(label) + r" \[s=(\d+)\] n=(\d+)\s+(.*)", line)
+            if match:
+                second, count, entries = match.groups()
+                frames.setdefault((int(second), int(count)), []).append(entries)
+        assert frames, stderr
+        by_second = {row["elapsed_second"]: row for row in stats["intervals"]["seconds"]}
+        for (second, count), chunks in frames.items():
+            row = by_second.get(second)
+            if row is not None and label == "TLS reconnect (us)":
+                row = row["reconnect_latency"]
+            assert count == (row["observations"] if row else 0), (second, count, row)
+            maximum = row["max_us"] if count else "N/A"
+            entries = " ".join(chunks).split()
+            assert ("max", str(maximum)) in zip(entries, entries[1:]), chunks
+            assert "p99.99 N/A" in " ".join(chunks), chunks
 
 
 def check(directory):
@@ -175,13 +201,13 @@ def check(directory):
                 samples = "1 observation" if count == 1 else f"{count} observations"
                 rendered = ", ".join(f"{label} {value if value is not None else 'N/A'}"
                                      for label, value in stats["percentiles_us"].items())
-                line = f"TLS handshake latency (us): {rendered} ({samples})"
+                line = f"TLS handshake latency (us): {rendered}, max {stats['max_us']} ({samples})"
                 assert line in (directory / "summary.txt").read_text().splitlines()
             data, _ = run(directory, port, other, "--out-file", "summary.txt", success=False)
             stats = data["TLS"]["handshakes"]
             assert stats["failed"] == 1 and stats["full"] == stats["resumed"] == 0, stats
             check_intervals(stats, 0)
-            assert "TLS handshake latency (us): p50 N/A, p99 N/A, p99.9 N/A (0 observations)" in (directory / "summary.txt").read_text().splitlines()
+            assert "TLS handshake latency (us): p50 N/A, p99 N/A, p99.9 N/A, max N/A (0 observations)" in (directory / "summary.txt").read_text().splitlines()
             data, _ = run(directory, port, f"{other}:{group}")
             assert data["TLS"]["negotiated_group"].upper() == group.upper()
             for invalid in ("X25519:no_such_group", "?X25519", "default", "-X25519", "X25519:"):

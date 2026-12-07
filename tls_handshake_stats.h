@@ -19,6 +19,7 @@
 #ifndef MEMTIER_TLS_HANDSHAKE_STATS_H
 #define MEMTIER_TLS_HANDSHAKE_STATS_H
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -27,6 +28,7 @@
 struct tls_handshake_interval
 {
     int64_t elapsed_second = -1;
+    int64_t max_us = -1, repeat_max_us = -1;
     unsigned long long full = 0, resumed = 0, failed = 0, repeat_attempts = 0;
     hdr_histogram *latency = NULL, *repeat_latency = NULL;
 
@@ -42,6 +44,7 @@ struct tls_handshake_interval
     void reset(int64_t second)
     {
         elapsed_second = second;
+        max_us = repeat_max_us = -1;
         full = resumed = failed = repeat_attempts = 0;
         if (latency) hdr_reset(latency);
         if (repeat_latency) hdr_reset(repeat_latency);
@@ -52,6 +55,8 @@ struct tls_handshake_interval
 
     bool record(int64_t duration_us, bool repeat)
     {
+        max_us = std::max(max_us, duration_us);
+        if (repeat) repeat_max_us = std::max(repeat_max_us, duration_us);
         if (!ensure_histogram(latency)) return false;
         memtier_record_latency(latency, duration_us);
         if (!repeat) return true;
@@ -76,7 +81,7 @@ struct tls_handshake_stats
     hdr_histogram *latency = NULL;
     std::atomic<unsigned long long> started{0}, full{0}, resumed{0}, failed{0};
     tls_handshake_interval intervals[window_seconds];
-    int64_t latest_second = -1;
+    int64_t latest_second = -1, max_us = -1;
     bool interval_histogram_error = false;
     unsigned long long repeat_attempts = 0, successful_repeats = 0;
 
@@ -108,6 +113,7 @@ struct tls_handshake_stats
         repeat_attempts += repeat;
         successful_repeats += repeat && success;
         if (success) {
+            max_us = std::max(max_us, duration_us);
             ++(reused ? slot.resumed : slot.full);
             if (!slot.record(duration_us, repeat)) interval_histogram_error = true;
         } else {
@@ -128,6 +134,8 @@ struct tls_handshake_stats
         if (!snapshot.copy_histogram(snapshot.latency, slot.latency) ||
             !snapshot.copy_histogram(snapshot.repeat_latency, slot.repeat_latency))
             interval_histogram_error = true;
+        snapshot.max_us = slot.max_us;
+        snapshot.repeat_max_us = slot.repeat_max_us;
         snapshot.full = slot.full;
         snapshot.resumed = slot.resumed;
         snapshot.failed = slot.failed;

@@ -151,7 +151,7 @@ def run_case(binary, directory, output, ports, group, workload, requests, percen
         raise RuntimeError(f"{path.name}: expected {expected} recorded handshake timings")
     percentiles = stats["percentiles_us"]
     command_latency = totals["Percentile Latencies"]["p99.00"] if "p99" in percentiles else totals["Average Latency"]
-    return group, workload, totals["Ops/sec"], command_latency, stats["observations"], percentiles
+    return group, workload, totals["Ops/sec"], command_latency, stats["observations"], stats["max_us"], percentiles
 
 
 def print_rows(rows):
@@ -159,11 +159,11 @@ def print_rows(rows):
     widths = [max(10, len(label) + len("HS  us")) for label in percentiles]
     headings = [f"{'HS ' + label + ' us':>{width}}" for label, width in zip(percentiles, widths)]
     command_label = "Cmd p99 ms" if "p99" in percentiles else "Cmd mean ms"
-    print(f"Group            Workload          Ops/sec {command_label:>12}  Samples " + " ".join(headings))
-    for group, workload, rate, command_latency, count, values in rows:
+    print(f"Group            Workload          Ops/sec {command_label:>12}  Samples  HS max us " + " ".join(headings))
+    for group, workload, rate, command_latency, count, maximum, values in rows:
         cells = [f"{values[label] if values[label] is not None else 'N/A':>{width}}"
                  for label, width in zip(percentiles, widths)]
-        print(f"{group:<16} {workload:<11} {rate:>11.2f} {command_latency:>12.3f} {count:>8d} " + " ".join(cells))
+        print(f"{group:<16} {workload:<11} {rate:>11.2f} {command_latency:>12.3f} {count:>8d} {maximum:>10d} " + " ".join(cells))
 
 
 def main():

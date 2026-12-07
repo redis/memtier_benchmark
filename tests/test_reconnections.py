@@ -439,6 +439,8 @@ def _assert_no_null_stats(env, results):
     allowed_nulls = set()
 
     def allow_unresolved_tails(row, path):
+        if row["observations"] == 0:
+            allowed_nulls.add(path + "/max_us")
         # These reconnect tests use the default percentile list.
         for label, alias, minimum in (("p50", "p50_us", 2), ("p99", "p99_us", 100), ("p99.9", "p99_9_us", 1000)):
             if row["observations"] < minimum:
