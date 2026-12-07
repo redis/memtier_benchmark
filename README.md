@@ -616,21 +616,60 @@ percentile columns are medians of the six run percentiles. [Benchmark details](h
 
 ### Reading the handshake summary
 
-This example summarizes 400 successful TLS handshakes.
+TLS handshake latency uses the full `--print-percentiles` list. For example,
+request `--print-percentiles=50,99,99.9,99.99,100` with memtier or the
+comparison script. The default list gives the following output for a run
+with 400 successful handshakes.
 
 ```text
-TLS handshake latency (us): p50 1282, p99 2553, p99.9 4915 (400 observations)
+TLS handshake latency (us): p50 1282, p99 2553, p99.9 N/A (400 observations)
 ```
 
-Every TLS run prints handshake statistics in the results summary (stdout or
-`--out-file`). Timing starts after the transport connects and ends when TLS
-completes, before Redis setup. The percentile line gives the number of successful
-handshake timings in the histogram and reports their latency in microseconds.
-The counters cover all runs and any data verification connections. A TLS error
-after the handshake starts counts as failed, a TCP refusal contributes no
-handshake, and a handshake still in progress at shutdown counts as unfinished.
+At p99.9, the upper tail is 0.1% of the samples. With 400 handshakes, that
+tail represents 0.4 observations. Memtier reports `N/A` until the sample
+count reaches 1,000. The minimum is 100 for p99, 10,000 for p99.99 and
+100,000 for p99.999. At the minimum, one observation represents the entire
+upper tail. Collect more samples across repeated runs for a stable estimate.
+If you want the observed maximum even in a small run, request p100.
 
-JSON output adds a compressed HDR histogram in `TLS.handshakes.latency_us_hdr`.
+Every TLS run reports handshake counters and latency in microseconds. Timing
+starts after TCP connects and ends when TLS completes, before Redis setup.
+Full and resumed handshakes contribute latency samples, including those from
+planned reconnects, recovery after connection loss and data verification.
+TLS failures have a separate count. A TCP refusal contributes no TLS attempt.
+A handshake in progress at shutdown counts as unfinished.
+
+### Following reconnects during a run
+
+The summary groups handshake outcomes by elapsed second. Each nonempty
+second includes the full, resumed and failed counts, repeat attempts, and
+latency percentiles for both all successful handshakes and successful
+reconnects alone. A repeat is another TLS attempt by the same memtier
+connection object. The first connection to each newly discovered cluster
+primary contributes an initial handshake. Failed attempts never contribute
+latency samples. Each percentile uses the observation count of its own row.
+
+For example, to see one-second updates while four clients reconnect every
+ten commands, run this against a verified TLS endpoint:
+
+```sh
+memtier_benchmark -s localhost -p 6379 --tls --cacert ca.pem \
+  --tls-protocols TLSv1.3 --tls-groups X25519MLKEM768 -t 1 -c 4 \
+  --test-time 30 --reconnect-interval 10 --realtime-latencies \
+  --print-percentiles=50,99,99.9,99.99 --json-out-file reconnect.json
+```
+
+The live TLS rows show the previous complete second. The final summary keeps
+nonempty seconds from a bounded 60-second window ending at the last handshake
+outcome and reports how many earlier outcomes fell outside it. Whole-run
+counts and the aggregate histogram cover the entire process. Interval
+histograms use two significant digits and the aggregate uses three.
+
+JSON stores the requested percentiles under `TLS.handshakes.percentiles_us`,
+using `null` for under-sampled values. The one-second records are in
+`TLS.handshakes.intervals.seconds`, with successful repeat timings under
+`reconnect_latency`. The compressed whole-run HDR histogram is available in
+`TLS.handshakes.latency_us_hdr`.
 The negotiated version, cipher and group describe the first successful
 connection. Older libraries can report the group as `unavailable`. The
 requested list is recorded separately in `configuration.tls_groups`. A single
@@ -1017,7 +1056,9 @@ interval. JSON configuration records the interval as `progress_interval`.
 
 ### Sliding-window tail latency
 
-`--realtime-latencies` prints three latency rows per tick: `inst` (each
+TLS runs also show [one-second handshake and reconnect latencies](#following-reconnects-during-a-run).
+
+`--realtime-latencies` prints three command latency rows per tick: `inst` (each
 client's current second), `win<N>s` (every sample completed in the last N
 seconds, set by `--latency-window=N`, default 60, 0 disables, max 3600) and
 `overall` (the whole run). For example, the last 60 seconds' p99.9999:

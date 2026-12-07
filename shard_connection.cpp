@@ -112,7 +112,7 @@ static int64_t tls_clock_us()
 void shard_connection::fail_tls_handshake()
 {
     if (m_tls_start_us > 0) {
-        ++m_config->handshakes->failed;
+        m_config->handshakes->record_outcome(false, false, m_tls_attempts > 1, 0);
         m_tls_start_us = 0;
     }
 }
@@ -595,6 +595,7 @@ bool shard_connection::setup_event(evutil_socket_t sockfd, bool tcp_connected)
 
         if (m_config->handshakes) {
             m_tls_start_us = tls_clock_us();
+            ++m_tls_attempts;
             ++m_config->handshakes->started;
         }
         m_bev = bufferevent_openssl_socket_new(m_event_base, sockfd, ctx, BUFFEREVENT_SSL_CONNECTING,
@@ -2249,9 +2250,9 @@ void shard_connection::handle_event(short events)
         }
         if (m_tls_start_us) {
             auto &stats = *m_config->handshakes;
-            memtier_record_latency_atomic(stats.latency, tls_clock_us() - m_tls_start_us);
+            int64_t duration_us = tls_clock_us() - m_tls_start_us;
             SSL *ssl = bufferevent_openssl_get_ssl(m_bev);
-            ++(SSL_session_reused(ssl) ? stats.resumed : stats.full);
+            stats.record_outcome(true, SSL_session_reused(ssl), m_tls_attempts > 1, duration_us);
             m_tls_start_us = 0;
         }
 #endif

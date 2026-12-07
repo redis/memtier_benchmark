@@ -6,9 +6,10 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from compare_tls_groups import GROUPS, SUITE, make_certificate, server
+from compare_tls_groups import GROUPS, SUITE, make_certificate, redis_cli, server
 
 
 BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else "./memtier_benchmark").resolve()
@@ -30,6 +31,101 @@ def run(directory, port, group, *extra, success=True, json_output=True):
     return json.loads(output.read_text()) if output.exists() else {}, result.stderr
 
 
+DEFAULT_TAILS = {"p50": 2, "p99": 100, "p99.9": 1000}
+
+
+def check_tails(row, tails):
+    values = row["percentiles_us"]
+    assert list(values) == list(tails), row
+    for label, minimum in tails.items():
+        value = values[label]
+        if row["observations"] >= minimum:
+            assert isinstance(value, int) and value > 0, row
+        else:
+            assert value is None, row
+    for label in DEFAULT_TAILS:
+        key = label.replace(".", "_") + "_us"
+        if label in tails:
+            assert row[key] == values[label], row
+        else:
+            assert key not in row, row
+
+
+def check_intervals(stats, repeats, tails=DEFAULT_TAILS):
+    assert stats["observations"] == stats["full"] + stats["resumed"], stats
+    check_tails(stats, tails)
+    intervals = stats["intervals"]
+    assert intervals["window_seconds"] == 60 and intervals["omitted_outcomes"] == 0, intervals
+    rows = intervals["seconds"]
+    times = [r["elapsed_second"] for r in rows]
+    assert times == sorted(set(times)) and all(t >= 0 for t in times), rows
+    for row in rows:
+        assert row["observations"] == row["full"] + row["resumed"], row
+        assert row["observations"] + row["failed"] > 0, row
+        check_tails(row, tails)
+        reconnect = row["reconnect_latency"]
+        assert reconnect["observations"] <= min(row["repeat_attempts"], row["observations"]), row
+        check_tails(reconnect, tails)
+    for field in ("observations", "full", "resumed", "failed"):
+        assert sum(r[field] for r in rows) == stats[field], (field, stats)
+    assert sum(r["repeat_attempts"] for r in rows) == stats["repeat_attempts"] == repeats, rows
+    # The controlled repeats in these tests succeed. A seed mismatch or a TCP
+    # refusal has no repeat handshake.
+    assert sum(r["reconnect_latency"]["observations"] for r in rows) == stats["successful_repeats"] == repeats, rows
+    return times
+
+
+def check_recovery(directory, port):
+    # Wait until this client has actually served a request. Killing an idle
+    # established connection tests reconnect-on-error independently of churn.
+    output = directory / "recovery.json"
+    args = [str(BINARY), "-s", "127.0.0.1", "-p", str(port), "--tls", "--cacert", "cert.pem",
+            "--tls-groups", GROUPS[0], "--tls-protocols", "TLSv1.3", "-c", "1", "-t", "1",
+            "-n", "30", "--command=PING", "--rate-limiting=5", "--reconnect-on-error",
+            "--retry-on-error", "--realtime-latencies", "--print-percentiles=0,99.99,100",
+            "--json-out-file", str(output)]
+
+    def ping_calls():
+        info = redis_cli(directory, "-p", str(port), "INFO", "commandstats")
+        for line in info.splitlines():
+            if line.startswith("cmdstat_ping:calls="):
+                return int(line.split("=", 1)[1].split(",", 1)[0])
+        return 0
+
+    baseline = ping_calls()
+    with subprocess.Popen(args, cwd=directory, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.PIPE, text=True) as process:
+        try:
+            deadline = time.monotonic() + 8
+            while ping_calls() == baseline:
+                if process.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError("TLS client did not start its PING workload")
+                time.sleep(.05)
+            # Cross a whole empty second between the initial and replacement
+            # handshakes so this also exercises sparse interval reporting.
+            time.sleep(2.1)
+            killed = redis_cli(directory, "-p", str(port), "CLIENT", "KILL", "TYPE", "normal", "SKIPME", "yes")
+            assert killed.strip() == "1", killed
+            _, stderr = process.communicate(timeout=20)
+            assert process.returncode == 0, stderr
+        finally:
+            if process.poll() is None:
+                process.kill()
+    data = json.loads(output.read_text())
+    assert data["ALL STATS"]["Totals"]["Count"] == 30, data["ALL STATS"]["Totals"]
+    stats = data["TLS"]["handshakes"]
+    assert (stats["full"], stats["resumed"], stats["failed"], stats["unfinished"]) == (2, 0, 0, 0), stats
+    times = check_intervals(stats, 1, {"p0": 1, "p99.99": 10000, "p100": 1})
+    assert len(times) == 2 and times[1] - times[0] >= 2, times
+    first, replacement = stats["intervals"]["seconds"]
+    assert first["reconnect_latency"]["observations"] == 0
+    assert replacement["reconnect_latency"]["percentiles_us"] == replacement["percentiles_us"]
+    for label in ("TLS handshake (us)", "TLS reconnect (us)"):
+        rows = [line for line in stderr.splitlines() if label + " [s=" in line]
+        assert rows and all("p99.99 N/A" in row for row in rows), rows
+        assert any("n=0" in row and "p100 N/A" in row for row in rows), rows
+
+
 def check(directory):
     make_certificate(directory)
     for group, other in (GROUPS, GROUPS[::-1]):
@@ -47,6 +143,24 @@ def check(directory):
                                   "--ratio=1:0", "--key-pattern=P:P", "-n", "2", mode)
                     assert data["TLS"]["handshakes"]["full"] == count, data["TLS"]
                     assert data["TLS"]["openssl_runtime_version"], data["TLS"]
+                    check_intervals(data["TLS"]["handshakes"], 0)
+                check_recovery(directory, port)
+                # Four observations resolve p75 exactly; p90 and deeper tails
+                # remain unresolved. Custom lists must not reintroduce defaults.
+                data, _ = run(directory, port, group, "--reconnect-interval=3",
+                              "--print-percentiles=0,75,90,99.99,100")
+                stats = data["TLS"]["handshakes"]
+                assert stats["observations"] == 4, stats
+                check_intervals(stats, 3, {"p0": 1, "p75": 4, "p90": 10, "p99.99": 10000, "p100": 1})
+                data, _ = run(directory, port, group, "-n", "100", "--reconnect-interval=1")
+                stats = data["TLS"]["handshakes"]
+                assert stats["observations"] == 100
+                check_intervals(stats, 99)
+                # Only the first handshake is initial. A second boundary can
+                # fall anywhere between it and the subsequent 99 reconnects.
+                for i, row in enumerate(stats["intervals"]["seconds"]):
+                    expected = row["observations"] - (1 if i == 0 else 0)
+                    assert row["reconnect_latency"]["observations"] == expected, row
             for interval, count in [(0, 1), (3, 4)]:
                 options = ["--reconnect-interval", str(interval)] if interval else []
                 data, _ = run(directory, port, group, "--out-file", "summary.txt", *options)
@@ -57,16 +171,17 @@ def check(directory):
                 assert tls["negotiated_group"].upper() == group.upper(), tls
                 assert (stats["full"], stats["resumed"], stats["failed"], stats["unfinished"]) == (count, 0, 0, 0), stats
                 assert base64.b64decode(stats["latency_us_hdr"], validate=True)
-                assert stats["p50_us"] > 0
+                check_intervals(stats, count - 1)
                 samples = "1 observation" if count == 1 else f"{count} observations"
-                line = (f"TLS handshake latency (us): p50 {stats['p50_us']}, p99 {stats['p99_us']}, "
-                        f"p99.9 {stats['p99_9_us']} ({samples})")
+                rendered = ", ".join(f"{label} {value if value is not None else 'N/A'}"
+                                     for label, value in stats["percentiles_us"].items())
+                line = f"TLS handshake latency (us): {rendered} ({samples})"
                 assert line in (directory / "summary.txt").read_text().splitlines()
             data, _ = run(directory, port, other, "--out-file", "summary.txt", success=False)
             stats = data["TLS"]["handshakes"]
             assert stats["failed"] == 1 and stats["full"] == stats["resumed"] == 0, stats
-            assert not {"p50_us", "p99_us", "p99_9_us"}.intersection(stats), stats
-            assert "TLS handshake latency (us): 0 observations" in (directory / "summary.txt").read_text().splitlines()
+            check_intervals(stats, 0)
+            assert "TLS handshake latency (us): p50 N/A, p99 N/A, p99.9 N/A (0 observations)" in (directory / "summary.txt").read_text().splitlines()
             data, _ = run(directory, port, f"{other}:{group}")
             assert data["TLS"]["negotiated_group"].upper() == group.upper()
             for invalid in ("X25519:no_such_group", "?X25519", "default", "-X25519", "X25519:"):
@@ -75,6 +190,7 @@ def check(directory):
         data, _ = run(directory, port, group, success=False)
         stats = data["TLS"]["handshakes"]
         assert stats["full"] == stats["resumed"] == stats["failed"] == stats["unfinished"] == 0, stats
+        check_intervals(stats, 0)
 
 
 if __name__ == "__main__":

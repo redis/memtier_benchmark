@@ -461,6 +461,7 @@ private:
     // The TCP-only bufferevent borrows this descriptor until TLS takes ownership.
     evutil_socket_t m_tls_pending_fd = -1;
     int64_t m_tls_start_us = 0;
+    uint64_t m_tls_attempts = 0; // Lifetime of this shard connection, across reconnects.
 
     void fail_tls_handshake();
 #endif

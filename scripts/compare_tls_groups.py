@@ -97,7 +97,7 @@ def get_calls(directory, ports):
     return counts
 
 
-def run_case(binary, directory, output, ports, group, workload, requests):
+def run_case(binary, directory, output, ports, group, workload, requests, percentiles):
     mismatch = workload == "mismatch"
     cluster = len(ports) > 1
     clients = 1 if mismatch else CLIENTS
@@ -105,7 +105,7 @@ def run_case(binary, directory, output, ports, group, workload, requests):
     command = [str(binary), "-s", "127.0.0.1", "-p", str(ports[0]), "--tls", "--cacert", "cert.pem",
                "--tls-protocols", "TLSv1.3", "--tls-groups", group, "-t", "1",
                "-c", str(clients), "-n", str(requests), "--pipeline", "1", "--connection-timeout", "5",
-               "--request-timeout", "5", "--print-percentiles", "50,99,99.9", "--hide-histogram",
+               "--request-timeout", "5", "--print-percentiles", percentiles, "--hide-histogram",
                "--json-out-file", str(path)]
     if cluster:
         command.extend(["--cluster-mode", "--ratio=0:1", "--key-pattern=S:S"])
@@ -147,15 +147,30 @@ def run_case(binary, directory, output, ports, group, workload, requests):
     expected = count if workload == "reconnect-1" else clients * len(ports)
     if (stats["full"], stats["resumed"], stats["failed"], stats["unfinished"]) != (expected, 0, 0, 0):
         raise RuntimeError(f"{path.name}: expected exactly {expected} full handshakes")
-    p99 = totals["Percentile Latencies"]["p99.00"]
-    return (f"{group:<16} {workload:<11} {totals['Ops/sec']:>11.2f} {p99:>12.3f} {stats['full']:>8d}"
-            f" {stats['p50_us']:>10d} {stats['p99_us']:>10d} {stats['p99_9_us']:>12d}")
+    if stats["observations"] != expected:
+        raise RuntimeError(f"{path.name}: expected {expected} recorded handshake timings")
+    percentiles = stats["percentiles_us"]
+    command_latency = totals["Percentile Latencies"]["p99.00"] if "p99" in percentiles else totals["Average Latency"]
+    return group, workload, totals["Ops/sec"], command_latency, stats["observations"], percentiles
+
+
+def print_rows(rows):
+    percentiles = list(rows[0][-1])
+    widths = [max(10, len(label) + len("HS  us")) for label in percentiles]
+    headings = [f"{'HS ' + label + ' us':>{width}}" for label, width in zip(percentiles, widths)]
+    command_label = "Cmd p99 ms" if "p99" in percentiles else "Cmd mean ms"
+    print(f"Group            Workload          Ops/sec {command_label:>12}  Samples " + " ".join(headings))
+    for group, workload, rate, command_latency, count, values in rows:
+        cells = [f"{values[label] if values[label] is not None else 'N/A':>{width}}"
+                 for label, width in zip(percentiles, widths)]
+        print(f"{group:<16} {workload:<11} {rate:>11.2f} {command_latency:>12.3f} {count:>8d} " + " ".join(cells))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--memtier", type=Path, default=Path("./memtier_benchmark"), help="memtier executable path")
     parser.add_argument("--requests", type=int, default=1000, help=f"commands per client ({CLIENTS} clients)")
+    parser.add_argument("--print-percentiles", default="50,99,99.9", help="memtier latency percentile list")
     parser.add_argument("--shards", type=int, help="run a fresh Redis Cluster pool with N primaries (3..16384)")
     parser.add_argument("--output-dir", required=True, type=Path, help="new directory for raw memtier JSON files")
     args = parser.parse_args()
@@ -180,13 +195,13 @@ def main():
         make_certificate(directory)
         for group, other in (GROUPS, GROUPS[::-1]):
             with topology(directory, group, args.shards) as ports:
-                run_case(binary, directory, output, ports, other, "mismatch", 1)
+                run_case(binary, directory, output, ports, other, "mismatch", 1, args.print_percentiles)
                 for workload in (("cluster-pool",) if args.shards else ("persistent", "reconnect-1")):
-                    rows.append(run_case(binary, directory, output, ports, group, workload, args.requests))
+                    rows.append(run_case(binary, directory, output, ports, group, workload,
+                                         args.requests, args.print_percentiles))
     scenario = f"GETs/client, {args.shards} primaries" if args.shards else "PINGs/client"
     print(f"TLS 1.3, {SUITE}, {CLIENTS} clients, {args.requests} {scenario}. Both mismatch controls passed.")
-    print("Group            Workload          Ops/sec   Cmd p99 ms  Full HS  HS p50 us  HS p99 us  HS p99.9 us")
-    print("\n".join(rows))
+    print_rows(rows)
     print(f"Raw JSON: {output}")
 
 
