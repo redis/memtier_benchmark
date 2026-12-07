@@ -831,9 +831,18 @@ jobs:
     steps:
     - uses: actions/checkout@v6
     - name: Install dependencies
+      run: brew install autoconf automake pkg-config cmake
+    - name: Build pinned OpenSSL 1.1.1w in an isolated prefix
+      working-directory: ${{ runner.temp }}
       run: |
-        brew install autoconf automake pkg-config cmake rbenv/tap/openssl@1.1
-        echo "SSL_PREFIX=$(brew --prefix rbenv/tap/openssl@1.1)" >> "$GITHUB_ENV"
+        curl -fLsS --retry 3 -o openssl-1.1.1w.tar.gz https://github.com/openssl/openssl/releases/download/OpenSSL_1_1_1w/openssl-1.1.1w.tar.gz
+        echo 'cf3098950cb4d853ad95c0841f1f9c6d3dc102dccfcacd521d93925208b76ac8  openssl-1.1.1w.tar.gz' | shasum -a 256 -c -
+        tar -xzf openssl-1.1.1w.tar.gz
+        cd openssl-1.1.1w
+        ./config shared no-tests --prefix="$RUNNER_TEMP/openssl-1.1.1w-install"
+        make -j3
+        make install_sw
+        echo "SSL_PREFIX=$RUNNER_TEMP/openssl-1.1.1w-install" >> "$GITHUB_ENV"
     - name: Build libevent against the selected OpenSSL
       run: bash scripts/build-macos-libevent.sh "$SSL_PREFIX"
     - name: Build
