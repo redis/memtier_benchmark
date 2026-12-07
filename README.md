@@ -14,7 +14,7 @@ memtier_benchmark is a command line utility developed by [Redis](https://redis.i
     * Random and sequential key name pattern policies
     * Random or ranged key expiration
     * Redis cluster
-    * TLS support
+    * TLS support, including [classical and post-quantum handshake measurements](#measuring-classical-and-post-quantum-tls)
     * ...and much more
 
 Read more at:
@@ -545,34 +545,49 @@ Otherwise:
 
 ## Measuring classical and post-quantum TLS
 
-Compare two TLS 1.3 key exchanges: classical `X25519` and hybrid
-`X25519MLKEM768` (X25519 plus ML-KEM-768). Use the same verified certificate,
-TLS 1.3 cipher suite, client count, pipeline depth and workload in both runs.
-This measures the effect of key exchange while keeping authentication and
-command traffic encryption the same.
+Use [the comparison script](scripts/compare_tls_groups.py) to measure the cost
+of switching from classical `X25519` to hybrid `X25519MLKEM768` (X25519 plus
+ML-KEM-768). Both runs use TLS 1.3, the same verified RSA certificate and
+`TLS_AES_128_GCM_SHA256`. Only the key exchange changes within each workload.
 
-Use a TLS-only Redis endpoint and OpenSSL builds that support both groups,
-such as OpenSSL 3.5. Configure the server for `tls-protocols "TLSv1.3"` and
-`tls-ciphersuites TLS_AES_128_GCM_SHA256`. On Redis versions with `tls-groups`,
-set it to one group and run the matching client command below. Repeat with the
-other group, keeping the certificate and endpoint settings fixed.
+From the repository root, with a TLS-enabled memtier build, Python 3, and
+`redis-server` and `openssl` on your PATH, run the following command. The
+client and server need OpenSSL with support for both groups (e.g. 3.5+).
+Choose a new directory for the raw JSON results.
 
 ```sh
-group=X25519  # Repeat with X25519MLKEM768 after changing the server group.
-memtier_benchmark -s localhost -p 6379 --tls --cacert ca.pem \
-  --tls-protocols TLSv1.3 --tls-groups "$group" -t 2 -c 4 -n 10000 \
-  --json-out-file "$group-persistent.json"
-memtier_benchmark -s localhost -p 6379 --tls --cacert ca.pem \
-  --tls-protocols TLSv1.3 --tls-groups "$group" -t 2 -c 4 -n 1000 \
-  --reconnect-interval 1 --json-out-file "$group-reconnect.json"
+python3 scripts/compare_tls_groups.py --memtier ./memtier_benchmark \
+  --requests 1000 --output-dir tls-comparison
 ```
 
-The persistent run shows command performance on established connections. The
-reconnect run opens a new connection for each request and provides more
-handshake samples. Compare command throughput and latency alongside handshake
-p50, p99 and p99.9. Check sample counts before interpreting tail percentiles.
-To measure full handshakes, check that the resumed count is zero. As a control,
-offer the opposite single group to each restricted server and verify it fails.
+The script generates a temporary certificate and starts a private TLS-only
+Redis server on loopback for each group. It verifies the negotiated settings
+and checks that offering only the opposite group fails. One worker drives four
+clients at pipeline depth one. Each client sends the specified number of
+`PING` requests in each workload.
+
+| Workload | What to compare |
+| --- | --- |
+| Persistent connections | Command throughput and latency when many requests share each handshake. |
+| Reconnect after each request | Full-handshake latency and throughput under connection churn. The command rate includes connection setup and Redis work. |
+
+Read the full-handshake count alongside p50, p99 and p99.9 (microseconds).
+Persistent runs yield few handshake samples. Increase the request count in
+the reconnect workload for tail comparisons. Client and server share a host
+in this example, so use measurements from the deployment of interest for
+capacity planning.
+
+In a separate ARM64 Linux loopback measurement using the default SET/GET mix,
+Redis 8.8.0 and OpenSSL 3.5.7, we observed the following medians across six
+three-second runs per configuration (one worker, four clients, pipeline depth
+one). Each reconnect run recorded
+at least 6,670 full handshakes. The percentile columns are medians of the six
+run percentiles. [Benchmark details](https://github.com/redis/memtier_benchmark/pull/912)
+
+| TLS 1.3 group | Persistent ops/s | Reconnect ops/s | Reconnect handshake p50 | Reconnect handshake p99 |
+| --- | ---: | ---: | ---: | ---: |
+| X25519 | 201,951 | 2,418 | 1.16 ms | 1.61 ms |
+| X25519MLKEM768 | 203,117 | 2,229 | 1.28 ms | 1.68 ms |
 
 Every TLS run prints handshake statistics in the results summary (stdout or
 `--out-file`). Timing starts after the transport connects and ends when TLS

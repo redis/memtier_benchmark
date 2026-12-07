@@ -2,51 +2,16 @@
 
 import base64
 import json
-import os
 from pathlib import Path
-import shutil
-import socket
 import subprocess
 import sys
 import tempfile
-import time
-from contextlib import contextmanager
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from compare_tls_groups import GROUPS, SUITE, make_certificate, server
 
 
 BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else "./memtier_benchmark").resolve()
-GROUPS = ("X25519", "X25519MLKEM768")
-SUITE = "TLS_AES_128_GCM_SHA256"
-
-
-@contextmanager
-def server(directory, group):
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    # Process-local policy also works with Redis versions predating tls-groups.
-    policy = directory / "openssl.cnf"
-    policy.write_text("openssl_conf=init\n[init]\nssl_conf=configs\n[configs]\n"
-                      f"system_default=policy\n[policy]\nGroups={group}\n")
-    args = [shutil.which("redis-server"), "--bind", "127.0.0.1", "--port", "0",
-            "--tls-port", str(port), "--tls-key-file", "key.pem", "--tls-cert-file",
-            "cert.pem", "--tls-ca-cert-file", "cert.pem", "--tls-auth-clients", "no",
-            "--tls-protocols", "TLSv1.3", "--tls-ciphersuites", SUITE, "--save", ""]
-    with subprocess.Popen(args, cwd=directory, env={**os.environ, "OPENSSL_CONF": str(policy)},
-                          stdout=sys.stderr) as process:
-        try:
-            for _ in range(100):
-                if process.poll() is not None:
-                    raise RuntimeError("Redis exited before accepting connections")
-                try:
-                    with socket.create_connection(("127.0.0.1", port), timeout=.2):
-                        break
-                except OSError:
-                    time.sleep(.05)
-            else:
-                raise RuntimeError("Timed out waiting for Redis")
-            yield port
-        finally:
-            process.terminate()
 
 
 def run(directory, port, group, *extra, success=True, json_output=True):
@@ -66,10 +31,7 @@ def run(directory, port, group, *extra, success=True, json_output=True):
 
 
 def check(directory):
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                    "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
-                    "-keyout", "key.pem", "-out", "cert.pem"], cwd=directory, check=True,
-                   stderr=subprocess.DEVNULL)
+    make_certificate(directory)
     for group, other in (GROUPS, GROUPS[::-1]):
         with server(directory, group) as port:
             run(directory, port, group, "--out-file", "summary.txt", json_output=False)

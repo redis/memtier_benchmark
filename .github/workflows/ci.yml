@@ -71,6 +71,7 @@ jobs:
         ./configure
         make -j2
         python3 tests/check_tls_groups.py
+        python3 scripts/compare_tls_groups.py --memtier ./memtier_benchmark --requests 10 --output-dir tls-comparison
 
   smoketest-build-distros:
     runs-on: ubuntu-latest
