@@ -33,13 +33,13 @@ _memtier_completions()
                    "--max-retry-queue" "--failed-keys-file"\
                    "--thread-conn-start-min-jitter-micros" "--thread-conn-start-max-jitter-micros"\
                    "--print-percentiles" "--latency-window" "--progress-interval" "--uri" "--sni"\
-                   "--cert" "--key" "--cacert" "--tls-protocols" "--tls-groups" "--tls-handshake-stats"\
+                   "--cert" "--key" "--cacert" "--tls-protocols" "--tls-groups"\
                    "-s" "-p" "-S" "-o" "-x" "-c" "-n" "-t" "-d" "-a" "-u")
 
   options_no_args=("--debug" "--show-config" "--hide-histogram" "--distinct-client-seed" "--randomize"\
                    "--random-data" "--data-verify" "--verify-only" "--generate-keys" "--key-stddev"\
                    "--key-median" "--key-zipf-exp" "--no-expiry" "--cluster-mode" "--scan-incremental-iteration"\
-                   "--print-all-runs" "--realtime-latencies" "--tls" "--tls-skip-verify" "--reconnect-on-error"\
+                   "--print-all-runs" "--realtime-latencies" "--tls" "--tls-handshake-stats" "--tls-skip-verify" "--reconnect-on-error"\
                    "--retry-on-error"\
                    "--help" "--version"\
                    "-D" "-R" "-h" "-v" "-4" "-6")

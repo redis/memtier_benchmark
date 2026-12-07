@@ -68,6 +68,8 @@ def check(directory):
                     "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
                     "-keyout", "key.pem", "-out", "cert.pem"], cwd=directory, check=True,
                    stderr=subprocess.DEVNULL)
+    _, error = run(directory, 1, "X25519", "--verify-only", success=False)
+    assert "--tls-handshake-stats requires a benchmark run" in error, error
     for group, other in (GROUPS, GROUPS[::-1]):
         with server(directory, group) as port:
             for interval, count in [(0, 1), (3, 4)]:

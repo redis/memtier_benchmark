@@ -1670,10 +1670,10 @@ static void config_init_defaults(struct benchmark_config *cfg)
     if (!cfg->statsd_run_label) cfg->statsd_run_label = "default";
     if (!cfg->graphite_port) cfg->graphite_port = 8080;
 
-        // Prometheus defaults - bind-addr only matters if --prometheus-port is set.
-        // NULL at parse time means "user didn't pass it" (so the W1 non-loopback
-        // warning never fires on the default); the loopback default is applied here,
-        // after parsing. PLAN.md section 5.
+    // Prometheus defaults - bind-addr only matters if --prometheus-port is set.
+    // NULL at parse time means "user didn't pass it" (so the W1 non-loopback
+    // warning never fires on the default); the loopback default is applied here,
+    // after parsing. PLAN.md section 5.
 #ifdef HAVE_EVHTTP
     if (!cfg->prometheus_bind_addr) cfg->prometheus_bind_addr = "127.0.0.1";
 #endif
@@ -5391,6 +5391,42 @@ static void cleanup_openssl_threads(void)
 }
 #endif
 
+static bool configure_tls_groups(SSL_CTX *ctx, const char *names)
+{
+#if defined(SSL_CTX_set1_groups_list) || defined(SSL_CTX_set1_curves_list)
+    auto set_groups = [ctx](const char *list) {
+#ifdef SSL_CTX_set1_groups_list
+        return SSL_CTX_set1_groups_list(ctx, list);
+#else
+        return SSL_CTX_set1_curves_list(ctx, list);
+#endif
+    };
+    // Validate each literal before setting the list. A provider may ignore an
+    // unknown name when it appears alongside a supported group.
+    std::string list(names);
+    size_t begin = 0;
+    for (;;) {
+        size_t end = list.find(':', begin);
+        std::string name = list.substr(begin, end - begin);
+        if (name.empty() || name[0] == '-' || !strcasecmp(name.c_str(), "DEFAULT") ||
+            name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") !=
+                std::string::npos ||
+            set_groups(name.c_str()) != 1) {
+            fprintf(stderr, "error: invalid or unsupported --tls-groups name '%s' (%s).\n", name.c_str(),
+                    openssl_runtime_version_text());
+            return false;
+        }
+        if (end == std::string::npos) break;
+        begin = end + 1;
+    }
+    if (set_groups(names) == 1) return true;
+    fprintf(stderr, "error: OpenSSL rejected --tls-groups list '%s'.\n", names);
+#else
+    fprintf(stderr, "error: this build cannot configure --tls-groups.\n");
+#endif
+    return false;
+}
+
 static void init_openssl(void)
 {
 #if OPENSSL_VERSION_NUMBER < 0x10100000L
@@ -6199,6 +6235,18 @@ int main(int argc, char *argv[])
         fprintf(stderr, "error: --tls-handshake-stats requires --json-out-file.\n");
         return 1;
     }
+    if (cfg.tls_measure_handshakes) {
+        if (cfg.verify_only) {
+            fprintf(stderr,
+                    "error: --tls-handshake-stats requires a benchmark run and cannot be used with --verify-only.\n");
+            return 1;
+        }
+        if (!handshake_stats.init()) {
+            fprintf(stderr, "error: could not initialize TLS handshake statistics.\n");
+            return 1;
+        }
+        cfg.handshakes = &handshake_stats;
+    }
     // Initialize OpenSSL only if we're really going to use it.
     if (cfg.tls) {
         init_openssl();
@@ -6212,40 +6260,10 @@ int main(int argc, char *argv[])
             fprintf(stderr, "error: could not initialize TLS context.\n");
             return 1;
         }
-        if (cfg.tls_groups) {
-#ifdef SSL_CTX_set1_groups_list
-            // Check each literal separately. Some libraries tolerate unknown names
-            // in a list containing a supported group, which would mask a fallback.
-            std::string list(cfg.tls_groups);
-            size_t begin = 0, end;
-            do {
-                end = list.find(':', begin);
-                std::string name = list.substr(begin, end - begin);
-                if (name.empty() || name[0] == '-' || !strcasecmp(name.c_str(), "DEFAULT") ||
-                    name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") !=
-                        std::string::npos ||
-                    SSL_CTX_set1_groups_list(cfg.openssl_ctx, name.c_str()) != 1) {
-                    fprintf(stderr, "error: invalid or unsupported --tls-groups name '%s' (%s).\n", name.c_str(),
-                            openssl_runtime_version_text());
-                    return 1;
-                }
-                begin = end + 1;
-            } while (end != std::string::npos);
-            if (SSL_CTX_set1_groups_list(cfg.openssl_ctx, cfg.tls_groups) != 1) {
-                fprintf(stderr, "error: OpenSSL rejected --tls-groups list '%s'.\n", cfg.tls_groups);
-                return 1;
-            }
-#else
-            fprintf(stderr, "error: this build cannot configure --tls-groups.\n");
+        if (cfg.tls_groups && !configure_tls_groups(cfg.openssl_ctx, cfg.tls_groups)) {
+            SSL_CTX_free(cfg.openssl_ctx);
+            cleanup_openssl();
             return 1;
-#endif
-        }
-        if (cfg.tls_measure_handshakes) {
-            if (!handshake_stats.init()) {
-                fprintf(stderr, "error: could not initialize TLS handshake statistics.\n");
-                return 1;
-            }
-            cfg.handshakes = &handshake_stats;
         }
         SSL_CTX_set_options(cfg.openssl_ctx, SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3);
 
@@ -6280,10 +6298,10 @@ int main(int argc, char *argv[])
             if (min_ver) SSL_CTX_set_min_proto_version(cfg.openssl_ctx, min_ver);
             if (max_ver) SSL_CTX_set_max_proto_version(cfg.openssl_ctx, max_ver);
 
-                // Gap-mask: explicitly disable any version inside [min,max] that the user
-                // omitted (e.g. --tls-protocols "tlsv1,tlsv1.2" must not allow tlsv1.1).
-                // Each #ifdef guard ensures the build succeeds on OpenSSL 4.0 where these
-                // constants have been removed.
+            // Gap-mask: explicitly disable any version inside [min,max] that the user
+            // omitted (e.g. --tls-protocols "tlsv1,tlsv1.2" must not allow tlsv1.1).
+            // Each #ifdef guard ensures the build succeeds on OpenSSL 4.0 where these
+            // constants have been removed.
 #ifdef SSL_OP_NO_TLSv1
             if (!(cfg.tls_protocols & REDIS_TLS_PROTO_TLSv1)) SSL_CTX_set_options(cfg.openssl_ctx, SSL_OP_NO_TLSv1);
 #endif
