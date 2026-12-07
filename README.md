@@ -543,36 +543,51 @@ Otherwise:
   file they cannot open or write fails the run, see
   [Output write errors](#output-write-errors).
 
-### Comparing TLS 1.3 named groups
+## Measuring classical and post-quantum TLS
 
-Use a verified TLS-only endpoint and an OpenSSL build supporting both groups (for
-example OpenSSL 3.5). Configure Redis with `tls-protocols "TLSv1.3"`, one
-`tls-ciphersuites` value such as `TLS_AES_128_GCM_SHA256`, and, on releases
-that support it, a matching single `tls-groups` value. Keep the certificate,
-server, client count and workload identical. For each matching server setting:
+Compare two TLS 1.3 key exchanges: classical `X25519` and hybrid
+`X25519MLKEM768` (X25519 plus ML-KEM-768). Use the same verified certificate,
+TLS 1.3 cipher suite, client count, pipeline depth and workload in both runs.
+This measures the effect of key exchange while keeping authentication and
+command traffic encryption the same.
+
+Use a TLS-only Redis endpoint and OpenSSL builds that support both groups,
+such as OpenSSL 3.5. Configure the server for `tls-protocols "TLSv1.3"` and
+`tls-ciphersuites TLS_AES_128_GCM_SHA256`. On Redis versions with `tls-groups`,
+set it to one group and run the matching client command below. Repeat with the
+other group, keeping the certificate and endpoint settings fixed.
 
 ```sh
-group=X25519  # Repeat with X25519MLKEM768
+group=X25519  # Repeat with X25519MLKEM768 after changing the server group.
 memtier_benchmark -s localhost -p 6379 --tls --cacert ca.pem \
-  --tls-protocols TLSv1.3 --tls-groups "$group" --tls-handshake-stats \
-  -t 2 -c 4 -n 100 --json-out-file "$group.json"
+  --tls-protocols TLSv1.3 --tls-groups "$group" -t 2 -c 4 -n 10000 \
+  --json-out-file "$group-persistent.json"
+memtier_benchmark -s localhost -p 6379 --tls --cacert ca.pem \
+  --tls-protocols TLSv1.3 --tls-groups "$group" -t 2 -c 4 -n 1000 \
+  --reconnect-interval 1 --json-out-file "$group-reconnect.json"
 ```
 
-Add `--reconnect-interval 10` to each command for a separate churn comparison.
-A single literal group offers no alternative group. A colon-separated list
-permits negotiation among its names. Omitting the option uses library defaults.
-Test the opposite single-group offer against each restricted server and check
-that it fails.
+The persistent run shows command performance on established connections. The
+reconnect run opens a new connection for each request and provides more
+handshake samples. Compare command throughput and latency alongside handshake
+p50, p99 and p99.9. Check sample counts before interpreting tail percentiles.
+To measure full handshakes, check that the resumed count is zero. As a control,
+offer the opposite single group to each restricted server and verify it fails.
 
-The TLS JSON object samples the negotiated version, cipher and group on the
-first successful connection. Older libraries may report the group as
-`unavailable`. The requested list is in `configuration.tls_groups`. With
-`--tls-handshake-stats`, counters and the compressed HDR histogram cover
-connections across benchmark runs. Successful latency starts after transport
-connect and ends at TLS completion, before Redis setup. Percentiles use
-microseconds. TCP refusals do not count as TLS failures. A handshake still in
-progress when the workload stops counts as unfinished. Full and resumed counts
-reflect OpenSSL's session status.
+Every TLS run prints handshake statistics in the results summary (stdout or
+`--out-file`). Timing starts after the transport connects and ends when TLS
+completes, before Redis setup. Successful handshakes populate the latency
+histogram in microseconds. The counters cover all runs and any data verification
+connections. A TLS error after the handshake starts counts as failed, a TCP
+refusal contributes no handshake, and a handshake still in progress at shutdown
+counts as unfinished.
+
+JSON output adds a compressed HDR histogram in `TLS.handshakes.latency_us_hdr`.
+The negotiated version, cipher and group describe the first successful
+connection. Older libraries can report the group as `unavailable`. The
+requested list is recorded separately in `configuration.tls_groups`. A single
+literal name gives a strict offer, a colon-separated list permits multiple
+groups, and omitting the option uses library defaults.
 
 ## Crash Reporting
 

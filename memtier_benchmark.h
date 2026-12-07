@@ -281,7 +281,6 @@ struct benchmark_config
     const char *tls_sni;
     int tls_protocols;
     const char *tls_groups;
-    bool tls_measure_handshakes;
     struct tls_handshake_stats *handshakes;
     std::string tls_negotiated_group;
     SSL_CTX *openssl_ctx;

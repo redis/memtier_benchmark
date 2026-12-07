@@ -1906,7 +1906,6 @@ static int config_parse_args(int argc, char *argv[], struct benchmark_config *cf
         o_tls_sni,
         o_tls_protocols,
         o_tls_groups,
-        o_tls_handshake_stats,
         o_hdr_file_prefix,
         o_rate_limiting,
         o_uri,
@@ -1949,7 +1948,6 @@ static int config_parse_args(int argc, char *argv[], struct benchmark_config *cf
         {"tls-skip-verify", 0, 0, o_tls_skip_verify},
         {"sni", 1, 0, o_tls_sni},
         {"tls-groups", 1, 0, o_tls_groups},
-        {"tls-handshake-stats", 0, 0, o_tls_handshake_stats},
         {"tls-protocols", 1, 0, o_tls_protocols},
 #endif
         {"out-file", 1, 0, 'o'},
@@ -2826,9 +2824,6 @@ static int config_parse_args(int argc, char *argv[], struct benchmark_config *cf
         case o_tls_groups:
             cfg->tls_groups = optarg;
             break;
-        case o_tls_handshake_stats:
-            cfg->tls_measure_handshakes = true;
-            break;
         case o_tls_protocols: {
             const char *tls_delimiter = ",";
             char *tls_token = std::strtok(optarg, tls_delimiter);
@@ -3325,7 +3320,6 @@ void usage()
         "      --cacert=FILE              Use specified CA certs bundle for TLS\n"
         "      --tls-skip-verify          Skip verification of server certificate\n"
         "      --tls-groups=LIST          Colon-separated TLS named groups (one name for a strict offer)\n"
-        "      --tls-handshake-stats      Record TLS handshake counts and HDR latency in JSON\n"
         "      --tls-protocols            Specify the tls protocol version to use, comma delemited. Use a combination "
         "of 'TLSv1', 'TLSv1.1', 'TLSv1.2' and 'TLSv1.3'.\n"
         "      --sni=STRING               Add an SNI header\n"
@@ -5391,6 +5385,63 @@ static void cleanup_openssl_threads(void)
 }
 #endif
 
+// Called after the benchmark workers have joined and optional data verification
+// has finished. The histogram covers all successful handshakes in this process.
+static void print_tls_summary(FILE *out, json_handler *json, const benchmark_config &cfg)
+{
+    const tls_handshake_stats &stats = *cfg.handshakes;
+    const auto full = stats.full.load();
+    const auto resumed = stats.resumed.load();
+    const auto failed = stats.failed.load();
+    const auto unfinished = stats.started.load() - full - resumed - failed;
+    fprintf(out, "\nTLS handshakes: %llu full, %llu resumed, %llu failed, %llu unfinished\n", full, resumed, failed,
+            unfinished);
+    if (json) {
+        json->open_nesting("TLS");
+        json->write_obj("openssl_runtime_version", "\"%s\"", openssl_runtime_version_text());
+    }
+    if (cfg.tls_negotiated_version) {
+        const char *group = cfg.tls_negotiated_group.empty() ? "unavailable" : cfg.tls_negotiated_group.c_str();
+        fprintf(out, "First TLS connection: %s, %s, group %s\n", cfg.tls_negotiated_version, cfg.tls_negotiated_cipher,
+                group);
+        if (json) {
+            json->write_obj("negotiated_version", "\"%s\"", cfg.tls_negotiated_version);
+            json->write_obj("negotiated_cipher", "\"%s\"", cfg.tls_negotiated_cipher);
+            json->write_obj("negotiated_group", "\"%s\"", group);
+        }
+    }
+    if (json) {
+        json->open_nesting("handshakes");
+        json->write_obj("full", "%llu", full);
+        json->write_obj("resumed", "%llu", resumed);
+        json->write_obj("failed", "%llu", failed);
+        json->write_obj("unfinished", "%llu", unfinished);
+    }
+    if (stats.latency->total_count) {
+        const long long p50 = hdr_value_at_percentile(stats.latency, 50);
+        const long long p99 = hdr_value_at_percentile(stats.latency, 99);
+        const long long p999 = hdr_value_at_percentile(stats.latency, 99.9);
+        fprintf(out, "TLS handshake latency (us): p50 %lld, p99 %lld, p99.9 %lld\n", p50, p99, p999);
+        if (json) {
+            json->write_obj("p50_us", "%lld", p50);
+            json->write_obj("p99_us", "%lld", p99);
+            json->write_obj("p99_9_us", "%lld", p999);
+        }
+    }
+    if (json) {
+        char *encoded = NULL;
+        if (hdr_log_encode(stats.latency, &encoded) == 0) {
+            json->write_obj("latency_us_hdr", "\"%s\"", encoded);
+        } else {
+            fprintf(stderr, "Failed to encode TLS handshake histogram\n");
+            g_output_failed = true;
+        }
+        free(encoded);
+        json->close_nesting();
+        json->close_nesting();
+    }
+}
+
 static bool configure_tls_groups(SSL_CTX *ctx, const char *names)
 {
 #if defined(SSL_CTX_set1_groups_list) || defined(SSL_CTX_set1_curves_list)
@@ -6227,28 +6278,16 @@ int main(int argc, char *argv[])
 
 #ifdef USE_TLS
     tls_handshake_stats handshake_stats;
-    if ((cfg.tls_groups || cfg.tls_measure_handshakes) && !cfg.tls) {
-        fprintf(stderr, "error: --tls-groups and --tls-handshake-stats require --tls.\n");
+    if (cfg.tls_groups && !cfg.tls) {
+        fprintf(stderr, "error: --tls-groups requires --tls.\n");
         return 1;
     }
-    if (cfg.tls_measure_handshakes && !cfg.json_out_file) {
-        fprintf(stderr, "error: --tls-handshake-stats requires --json-out-file.\n");
-        return 1;
-    }
-    if (cfg.tls_measure_handshakes) {
-        if (cfg.verify_only) {
-            fprintf(stderr,
-                    "error: --tls-handshake-stats requires a benchmark run and cannot be used with --verify-only.\n");
-            return 1;
-        }
+    if (cfg.tls) {
         if (!handshake_stats.init()) {
             fprintf(stderr, "error: could not initialize TLS handshake statistics.\n");
             return 1;
         }
         cfg.handshakes = &handshake_stats;
-    }
-    // Initialize OpenSSL only if we're really going to use it.
-    if (cfg.tls) {
         init_openssl();
 
 #if OPENSSL_VERSION_NUMBER < 0x10100000L
@@ -6738,50 +6777,6 @@ int main(int argc, char *argv[])
             jsonhandler->close_nesting();
         }
 
-#ifdef USE_TLS
-        // Record the negotiated TLS protocol/cipher (captured once on the first
-        // handshake during the run; config_print_to_json runs too early to know
-        // it). One object for the whole run, mirroring the single stderr line.
-        if (jsonhandler != NULL && cfg.tls && (cfg.tls_negotiated_version || cfg.handshakes)) {
-            jsonhandler->open_nesting("TLS");
-            if (cfg.tls_negotiated_version) {
-                jsonhandler->write_obj("negotiated_group", "\"%s\"",
-                                       cfg.tls_negotiated_group.empty() ? "unavailable"
-                                                                        : cfg.tls_negotiated_group.c_str());
-                jsonhandler->write_obj("negotiated_version", "\"%s\"", cfg.tls_negotiated_version);
-                jsonhandler->write_obj("negotiated_cipher", "\"%s\"",
-                                       cfg.tls_negotiated_cipher ? cfg.tls_negotiated_cipher : "");
-            }
-            if (cfg.handshakes) {
-                jsonhandler->open_nesting("handshakes");
-                jsonhandler->write_obj("full", "%llu", handshake_stats.full.load());
-                jsonhandler->write_obj("resumed", "%llu", handshake_stats.resumed.load());
-                jsonhandler->write_obj("failed", "%llu", handshake_stats.failed.load());
-                jsonhandler->write_obj("unfinished", "%llu",
-                                       handshake_stats.started.load() - handshake_stats.full.load() -
-                                           handshake_stats.resumed.load() - handshake_stats.failed.load());
-                if (handshake_stats.latency->total_count) {
-                    jsonhandler->write_obj("p50_us", "%lld",
-                                           (long long) hdr_value_at_percentile(handshake_stats.latency, 50));
-                    jsonhandler->write_obj("p99_us", "%lld",
-                                           (long long) hdr_value_at_percentile(handshake_stats.latency, 99));
-                    jsonhandler->write_obj("p99_9_us", "%lld",
-                                           (long long) hdr_value_at_percentile(handshake_stats.latency, 99.9));
-                }
-                char *encoded = NULL;
-                if (hdr_log_encode(handshake_stats.latency, &encoded) == 0)
-                    jsonhandler->write_obj("latency_us_hdr", "\"%s\"", encoded);
-                else {
-                    fprintf(stderr, "Failed to encode TLS handshake histogram\n");
-                    g_output_failed = true;
-                }
-                free(encoded);
-                jsonhandler->close_nesting();
-            }
-            jsonhandler->close_nesting();
-        }
-#endif
-
         // If more than 1 run was used, compute best, worst and average
         // Furthermore, if print_all_runs is enabled we save separate histograms per run.
         // The section names follow --run-count, so JSON keys stay stable; their
@@ -6879,6 +6874,10 @@ int main(int argc, char *argv[])
         delete verify_protocol;
         event_base_free(verify_event_base);
     }
+
+#ifdef USE_TLS
+    if (cfg.tls) print_tls_summary(outfile, jsonhandler, cfg);
+#endif
 
     // A results file that could not be written (disk full, quota, I/O error)
     // fails the run, with one exception: stdout (or an --out-file that is

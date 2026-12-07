@@ -49,12 +49,14 @@ def server(directory, group):
             process.terminate()
 
 
-def run(directory, port, group, *extra, success=True):
+def run(directory, port, group, *extra, success=True, json_output=True):
     output = directory / "result.json"
     output.unlink(missing_ok=True)
     args = [str(BINARY), "-s", "127.0.0.1", "-p", str(port), "-c", "1", "-t", "1",
             "-n", "12", "--tls", "--cacert", "cert.pem", "--tls-protocols", "TLSv1.3",
-            "--tls-handshake-stats", "--json-out-file", str(output), "--connection-timeout", "3"]
+            "--connection-timeout", "3"]
+    if json_output:
+        args += ["--json-out-file", str(output)]
     if group is not None:
         args += ["--tls-groups", group]
     result = subprocess.run(args + list(extra), cwd=directory, capture_output=True,
@@ -68,10 +70,20 @@ def check(directory):
                     "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
                     "-keyout", "key.pem", "-out", "cert.pem"], cwd=directory, check=True,
                    stderr=subprocess.DEVNULL)
-    _, error = run(directory, 1, "X25519", "--verify-only", success=False)
-    assert "--tls-handshake-stats requires a benchmark run" in error, error
     for group, other in (GROUPS, GROUPS[::-1]):
         with server(directory, group) as port:
+            run(directory, port, group, "--out-file", "summary.txt", json_output=False)
+            summary = (directory / "summary.txt").read_text()
+            assert "TLS handshakes: 1 full, 0 resumed, 0 failed, 0 unfinished" in summary, summary
+            assert "TLS handshake latency (us): p50 " in summary, summary
+            assert f"group {group}".upper() in summary.upper(), summary
+            if group == GROUPS[0]:
+                source = Path(__file__).resolve().with_name("data-import-2-keys.txt")
+                for mode, count in (("--data-verify", 2), ("--verify-only", 1)):
+                    data, _ = run(directory, port, None, "--data-import", str(source),
+                                  "--ratio=1:0", "--key-pattern=P:P", "-n", "2", mode)
+                    assert data["TLS"]["handshakes"]["full"] == count, data["TLS"]
+                    assert data["TLS"]["openssl_runtime_version"], data["TLS"]
             for interval, count in [(0, 1), (3, 4)]:
                 options = ["--reconnect-interval", str(interval)] if interval else []
                 data, _ = run(directory, port, group, *options)

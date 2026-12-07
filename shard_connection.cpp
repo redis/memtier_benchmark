@@ -576,7 +576,7 @@ bool shard_connection::setup_event(evutil_socket_t sockfd, bool tcp_connected)
         // enter the handshake histogram. Never enable application I/O here.
         m_bev = bufferevent_socket_new(m_event_base, sockfd, 0);
         if (!m_bev) {
-            benchmark_error_log("error: could not create TCP connection event.\n");
+            benchmark_error_log("error: bufferevent_socket_new() failed; cannot create the TCP connection for TLS.\n");
             evutil_closesocket(sockfd);
             return false;
         }

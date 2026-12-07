@@ -22,7 +22,7 @@
 #include <atomic>
 #include "latency_histogram.h"
 
-// Allocated only for --tls-handshake-stats. Read after the workers join.
+// The histogram is allocated only for TLS connections. Read after the workers join.
 struct tls_handshake_stats
 {
     hdr_histogram *latency = NULL;
