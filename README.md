@@ -543,6 +543,37 @@ Otherwise:
   file they cannot open or write fails the run, see
   [Output write errors](#output-write-errors).
 
+### Comparing TLS 1.3 named groups
+
+Use a verified TLS-only endpoint and an OpenSSL build supporting both groups (for
+example OpenSSL 3.5). Configure Redis with `tls-protocols "TLSv1.3"`, one
+`tls-ciphersuites` value such as `TLS_AES_128_GCM_SHA256`, and, on releases
+that support it, a matching single `tls-groups` value. Keep the certificate,
+server, client count and workload identical. For each matching server setting:
+
+```sh
+group=X25519  # Repeat with X25519MLKEM768
+memtier_benchmark -s localhost -p 6379 --tls --cacert ca.pem \
+  --tls-protocols TLSv1.3 --tls-groups "$group" --tls-handshake-stats \
+  -t 2 -c 4 -n 100 --json-out-file "$group.json"
+```
+
+Add `--reconnect-interval 10` to each command for a separate churn comparison.
+A single literal group offers no alternative group. A colon-separated list
+permits negotiation among its names. Omitting the option uses library defaults.
+Test the opposite single-group offer against each restricted server and check
+that it fails.
+
+The TLS JSON object samples the negotiated version, cipher and group on the
+first successful connection. Older libraries may report the group as
+`unavailable`. The requested list is in `configuration.tls_groups`. With
+`--tls-handshake-stats`, counters and the compressed HDR histogram cover
+connections across benchmark runs. Successful latency starts after transport
+connect and ends at TLS completion, before Redis setup. Percentiles use
+microseconds. TCP refusals do not count as TLS failures. A handshake still in
+progress when the workload stops counts as unfinished. Full and resumed counts
+reflect OpenSSL's session status.
+
 ## Crash Reporting
 
 memtier_benchmark includes built-in crash handling that automatically generates detailed bug reports when the program crashes. If you encounter a crash, the tool will print a comprehensive report including:

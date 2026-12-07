@@ -56,6 +56,22 @@ jobs:
     - name: Check distribution with the default completion directory
       run: make -j2 distcheck
 
+  tls-named-groups:
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+    - uses: actions/checkout@v5
+    - name: Install OpenSSL 3.5 and Redis test dependencies
+      run: |
+        apt-get update
+        apt-get install -y --no-install-recommends build-essential autoconf automake pkg-config libevent-dev libssl-dev zlib1g-dev libpcre2-dev openssl redis-server python3
+    - name: Exercise strict classical and hybrid offers
+      run: |
+        autoreconf -if
+        ./configure
+        make -j2
+        python3 tests/check_tls_groups.py
+
   smoketest-build-distros:
     runs-on: ubuntu-latest
     continue-on-error: true

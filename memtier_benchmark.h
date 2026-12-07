@@ -280,6 +280,10 @@ struct benchmark_config
     bool tls_skip_verify;
     const char *tls_sni;
     int tls_protocols;
+    const char *tls_groups;
+    bool tls_measure_handshakes;
+    struct tls_handshake_stats *handshakes;
+    std::string tls_negotiated_group;
     SSL_CTX *openssl_ctx;
     // Negotiated TLS protocol/cipher, captured once on the first completed
     // handshake (static OpenSSL strings; NULL until then). Written under a

@@ -68,6 +68,12 @@ Skip verification of server certificate
 \fB\-\-tls\-protocols\fR
 Specify the tls protocol version to use, comma delemited. Use a combination of 'TLSv1', 'TLSv1.1', 'TLSv1.2' and 'TLSv1.3'.
 .TP
+\fB\-\-tls\-groups\fR=\fI\,LIST\/\fR
+Offer a colon-separated list of literal OpenSSL named groups. For a strict TLS 1.3 comparison, select TLSv1.3 and one group per run.
+.TP
+\fB\-\-tls\-handshake\-stats\fR
+Record full, resumed, failed and unfinished handshakes and successful handshake latency in microseconds. Requires TLS and JSON output.
+.TP
 \fB\-\-sni\fR=\fI\,STRING\/\fR
 Add an SNI header
 .TP
