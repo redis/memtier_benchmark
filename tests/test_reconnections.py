@@ -434,8 +434,25 @@ def _assert_time_series_within(env, results, max_second):
 
 
 def _assert_no_null_stats(env, results):
-    """No NaN (written as null) or infinite value outside "configuration"."""
+    """Reject non-finite stats. TLS tails may be null below their sample minimum."""
     bad = []
+    allowed_nulls = set()
+
+    def allow_unresolved_tails(row, path):
+        # These reconnect tests use the default percentile list.
+        for label, alias, minimum in (("p50", "p50_us", 2), ("p99", "p99_us", 100), ("p99.9", "p99_9_us", 1000)):
+            if row["observations"] < minimum:
+                allowed_nulls.add(path + "/percentiles_us/" + label)
+                allowed_nulls.add(path + "/" + alias)
+
+    if "TLS" in results:
+        handshakes = results["TLS"]["handshakes"]
+        root = "/TLS/handshakes"
+        allow_unresolved_tails(handshakes, root)
+        for index, row in enumerate(handshakes["intervals"]["seconds"]):
+            path = "{}/intervals/seconds/{}".format(root, index)
+            allow_unresolved_tails(row, path)
+            allow_unresolved_tails(row["reconnect_latency"], path + "/reconnect_latency")
 
     def walk(value, path):
         if isinstance(value, dict):
@@ -444,7 +461,7 @@ def _assert_no_null_stats(env, results):
         elif isinstance(value, list):
             for i, v in enumerate(value):
                 walk(v, "{}/{}".format(path, i))
-        elif value is None or (isinstance(value, float) and not math.isfinite(value)):
+        elif (value is None and path not in allowed_nulls) or (isinstance(value, float) and not math.isfinite(value)):
             bad.append(path)
 
     for section, value in results.items():
