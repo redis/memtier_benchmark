@@ -831,18 +831,20 @@ jobs:
     steps:
     - uses: actions/checkout@v6
     - name: Install dependencies
-      run: brew install autoconf automake pkg-config cmake openssl@1.1
+      run: |
+        brew install autoconf automake pkg-config cmake rbenv/tap/openssl@1.1
+        echo "SSL_PREFIX=$(brew --prefix rbenv/tap/openssl@1.1)" >> "$GITHUB_ENV"
     - name: Build libevent against the selected OpenSSL
-      run: bash scripts/build-macos-libevent.sh "$(brew --prefix openssl@1.1)"
+      run: bash scripts/build-macos-libevent.sh "$SSL_PREFIX"
     - name: Build
       run: |
         autoreconf -ivf
-        PKG_CONFIG_PATH="$RUNNER_TEMP/libevent-memtier/lib/pkgconfig:$(brew --prefix openssl@1.1)/lib/pkgconfig" ./configure
+        PKG_CONFIG_PATH="$RUNNER_TEMP/libevent-memtier/lib/pkgconfig:$SSL_PREFIX/lib/pkgconfig" ./configure
         make
     - name: Verify version, libevent, openssl
       run: |
         ./memtier_benchmark --version
-        bash scripts/check-macos-tls-links.sh "$(brew --prefix openssl@1.1)"
+        bash scripts/check-macos-tls-links.sh "$SSL_PREFIX"
     - name: Unit tests
       run: |
         if ! make check; then
