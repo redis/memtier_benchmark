@@ -11,7 +11,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from compare_tls_groups import GROUPS, SUITE, make_certificate, redis_cli, server
+from compare_tls_groups import GROUPS, SUITE, make_certificate, redis_cli, server, topology
 
 
 BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else "./memtier_benchmark").resolve()
@@ -88,36 +88,40 @@ def check_intervals(stats, repeats, tails=DEFAULT_TAILS):
     return times
 
 
-def check_recovery(directory, port):
-    # Wait until this client has actually served a request. Killing an idle
-    # established connection tests reconnect-on-error independently of churn.
+def check_recovery(directory, ports):
+    # In a cluster drop an active connection on a discovered primary, leaving
+    # the seed up to refresh the slot map and reconnect that primary.
+    cluster = len(ports) > 1
+    target_port = ports[-1]
     output = directory / "recovery.json"
-    args = [str(BINARY), "-s", "127.0.0.1", "-p", str(port), "--tls", "--cacert", "cert.pem",
+    args = [str(BINARY), "-s", "127.0.0.1", "-p", str(ports[0]), "--tls", "--cacert", "cert.pem",
             "--tls-groups", GROUPS[0], "--tls-protocols", "TLSv1.3", "-c", "1", "-t", "1",
-            "-n", "30", "--command=PING", "--rate-limiting=5", "--reconnect-on-error",
+            "-n", "30", "--rate-limiting=5", "--reconnect-on-error",
             "--retry-on-error", "--realtime-latencies", "--print-percentiles=0,99.99,100",
             "--json-out-file", str(output)]
+    args += ["--cluster-mode", "--ratio=0:1", "--key-pattern=S:S"] if cluster else ["--command=PING"]
 
-    def ping_calls():
-        info = redis_cli(directory, "-p", str(port), "INFO", "commandstats")
+    def workload_calls():
+        prefix = "cmdstat_get:calls=" if cluster else "cmdstat_ping:calls="
+        info = redis_cli(directory, "-p", str(target_port), "INFO", "commandstats")
         for line in info.splitlines():
-            if line.startswith("cmdstat_ping:calls="):
+            if line.startswith(prefix):
                 return int(line.split("=", 1)[1].split(",", 1)[0])
         return 0
 
-    baseline = ping_calls()
+    baseline = workload_calls()
     with subprocess.Popen(args, cwd=directory, stdout=subprocess.DEVNULL,
                           stderr=subprocess.PIPE, text=True) as process:
         try:
             deadline = time.monotonic() + 8
-            while ping_calls() == baseline:
+            while workload_calls() == baseline:
                 if process.poll() is not None or time.monotonic() >= deadline:
-                    raise RuntimeError("TLS client did not start its PING workload")
+                    raise RuntimeError(f"TLS client did not start its workload on port {target_port}")
                 time.sleep(.05)
-            # Cross a whole empty second between the initial and replacement
-            # handshakes so this also exercises sparse interval reporting.
-            time.sleep(2.1)
-            killed = redis_cli(directory, "-p", str(port), "CLIENT", "KILL", "TYPE", "normal", "SKIPME", "yes")
+            if not cluster:
+                # Exercise a whole empty second between the initial and replacement handshakes.
+                time.sleep(2.1)
+            killed = redis_cli(directory, "-p", str(target_port), "CLIENT", "KILL", "TYPE", "normal", "SKIPME", "yes")
             assert killed.strip() == "1", killed
             _, stderr = process.communicate(timeout=20)
             assert process.returncode == 0, stderr
@@ -127,8 +131,10 @@ def check_recovery(directory, port):
     data = json.loads(output.read_text())
     assert data["ALL STATS"]["Totals"]["Count"] == 30, data["ALL STATS"]["Totals"]
     stats = data["TLS"]["handshakes"]
-    assert (stats["full"], stats["resumed"], stats["failed"], stats["unfinished"]) == (2, 0, 0, 0), stats
+    assert (stats["full"], stats["resumed"], stats["failed"], stats["unfinished"]) == (len(ports) + 1, 0, 0, 0), stats
     times = check_intervals(stats, 1, {"p0": 1, "p99.99": 10000, "p100": 1})
+    if cluster:
+        return
     assert len(times) == 2 and times[1] - times[0] >= 2, times
     first, replacement = stats["intervals"]["seconds"]
     assert first["reconnect_latency"]["observations"] == 0
@@ -176,7 +182,7 @@ def check(directory):
                     assert data["TLS"]["handshakes"]["full"] == count, data["TLS"]
                     assert data["TLS"]["openssl_runtime_version"], data["TLS"]
                     check_intervals(data["TLS"]["handshakes"], 0)
-                check_recovery(directory, port)
+                check_recovery(directory, [port])
                 # Four observations resolve p75 exactly; p90 and deeper tails
                 # remain unresolved. Custom lists must not reintroduce defaults.
                 data, _ = run(directory, port, group, "--reconnect-interval=3",
@@ -223,6 +229,9 @@ def check(directory):
         stats = data["TLS"]["handshakes"]
         assert stats["full"] == stats["resumed"] == stats["failed"] == stats["unfinished"] == 0, stats
         check_intervals(stats, 0)
+
+    with topology(directory, GROUPS[0], 3) as ports:
+        check_recovery(directory, ports)
 
 
 if __name__ == "__main__":

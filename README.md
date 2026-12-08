@@ -557,7 +557,8 @@ Set the host, TLS port and CA file for your running server. This example
 assumes the endpoint accepts the hybrid group and permits `PING`. If Redis
 requires authentication, supply your usual `--authenticate` credentials.
 For mutual TLS, add `--cert client.crt --key client.key`. For an endpoint
-that requires SNI, add `--sni "$host"`.
+that requires SNI, add `--sni "$host"`. The CA file verifies the certificate
+chain. This client does not check the endpoint hostname against the certificate.
 
 ```sh
 host=redis.example.com
@@ -658,11 +659,11 @@ primary contributes an initial handshake. Failed attempts never contribute
 latency samples. Each percentile uses the observation count of its own row.
 
 For example, to see one-second updates while four clients reconnect every
-ten commands, run this against a verified TLS endpoint:
+ten commands, run this against the same TLS endpoint:
 
 ```sh
-memtier_benchmark -s localhost -p 6379 --tls --cacert ca.pem \
-  --tls-protocols TLSv1.3 --tls-groups X25519MLKEM768 -t 1 -c 4 \
+memtier_benchmark -s "$host" -p "$port" --tls --cacert "$ca" \
+  --tls-protocols TLSv1.3 --tls-groups X25519MLKEM768 --command=PING -t 1 -c 4 \
   --test-time 30 --reconnect-interval 10 --realtime-latencies \
   --print-percentiles=50,99,99.9,99.99 --json-out-file reconnect.json
 ```

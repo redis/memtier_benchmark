@@ -149,6 +149,11 @@ def run_case(binary, directory, output, ports, group, workload, requests, percen
         raise RuntimeError(f"{path.name}: expected exactly {expected} full handshakes")
     if stats["observations"] != expected:
         raise RuntimeError(f"{path.name}: expected {expected} recorded handshake timings")
+    repeats = expected - clients if workload == "reconnect-1" else 0
+    if (stats["repeat_attempts"], stats["successful_repeats"]) != (repeats, repeats):
+        raise RuntimeError(f"{path.name}: expected {repeats} repeat handshakes")
+    if repeats == 0 and any(row["reconnect_latency"]["observations"] for row in stats["intervals"]["seconds"]):
+        raise RuntimeError(f"{path.name}: fresh connections contributed reconnect latency samples")
     percentiles = stats["percentiles_us"]
     command_latency = totals["Percentile Latencies"]["p99.00"] if "p99" in percentiles else totals["Average Latency"]
     return group, workload, totals["Ops/sec"], command_latency, stats["observations"], stats["max_us"], percentiles
