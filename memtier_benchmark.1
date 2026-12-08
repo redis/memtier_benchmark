@@ -51,7 +51,7 @@ redis\-cli \-u: write '@' as %40, '/' as %2F, '%' as
 %25 and, in the password, ':' as %3A.
 .TP
 \fB\-\-tls\fR
-Enable SSL/TLS transport security
+Enable SSL/TLS transport security. The summary includes full, resumed, failed and unfinished handshakes and successful handshake latency percentiles in microseconds. JSON output also includes the compressed HDR histogram.
 .TP
 \fB\-\-cert\fR=\fI\,FILE\/\fR
 Use specified client certificate for TLS
@@ -67,6 +67,9 @@ Skip verification of server certificate
 .TP
 \fB\-\-tls\-protocols\fR
 Specify the tls protocol version to use, comma delemited. Use a combination of 'TLSv1', 'TLSv1.1', 'TLSv1.2' and 'TLSv1.3'.
+.TP
+\fB\-\-tls\-groups\fR=\fI\,LIST\/\fR
+Offer a colon-separated list of literal OpenSSL named groups. For a strict TLS 1.3 comparison, select TLSv1.3 and one group per run.
 .TP
 \fB\-\-sni\fR=\fI\,STRING\/\fR
 Add an SNI header
@@ -146,13 +149,13 @@ Supervision and metric sampling keep their existing cadence.
 Instantaneous rates describe the most recent sample, not the display interval.
 .TP
 \fB\-\-print\-percentiles\fR
-Specify which percentiles info to print on the results table (by default prints percentiles: 50,99,99.9)
+Specify the percentiles for the results table and TLS handshake statistics (default: 50,99,99.9).
 .TP
 \fB\-\-print\-all\-runs\fR
 When performing multiple test iterations, print and save results for all iterations
 .TP
 \fB\-\-realtime\-latencies\fR
-Replace the periodic single\-line progress output with a per\-tick block: line 1 = throughput + miss ratio, then labeled latency rows carrying the percentiles configured by \fB\-\-print\-percentiles\fR: inst (each client's current second), win<N>s (sliding window, see \fB\-\-latency\-window\fR) and overall (full run). Each row shows its sample count n; a percentile p with fewer than 100/(100\-p) samples (1M for p99.9999) is not resolved and is marked '*'. Redraws in place on a TTY; appends cleanly when stderr is redirected to a file.
+Replace the periodic single\-line progress output with a per\-tick block: line 1 = throughput + miss ratio, then labeled latency rows carrying the percentiles configured by \fB\-\-print\-percentiles\fR: inst (each client's current second), win<N>s (sliding window, see \fB\-\-latency\-window\fR) and overall (full run). Each row shows its sample count n; a percentile p with fewer than 100/(100\-p) samples (1M for p99.9999) is not resolved and is marked '*'. Redraws in place on a TTY; appends cleanly when stderr is redirected to a file. TLS runs also show handshake and reconnect latencies in microseconds for the previous complete second, with N/A for under\-sampled percentiles.
 .TP
 \fB\-\-latency\-window\fR=\fI\,SECS\/\fR
 Sliding\-window size for the win<N>s row of \fB\-\-realtime\-latencies\fR: percentiles over every sample completed in the last SECS seconds. Default: 60. Set to 0 to disable the row. Max: 3600.

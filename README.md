@@ -14,7 +14,7 @@ memtier_benchmark is a command line utility developed by [Redis](https://redis.i
     * Random and sequential key name pattern policies
     * Random or ranged key expiration
     * Redis cluster
-    * TLS support
+    * TLS support, including [classical and post-quantum handshake measurements](#measuring-classical-and-post-quantum-tls)
     * ...and much more
 
 Read more at:
@@ -543,6 +543,148 @@ Otherwise:
   file they cannot open or write fails the run, see
   [Output write errors](#output-write-errors).
 
+## Measuring classical and post-quantum TLS
+
+### Benchmark an existing TLS endpoint
+
+We tested Redis 8.8.0 linked to OpenSSL 3.5.7 with classical
+`X25519` and hybrid `X25519MLKEM768` (X25519 plus ML-KEM-768). Both the
+memtier build and the server's TLS endpoint must support the group being
+tested. If a proxy terminates TLS, its configuration determines which groups
+memtier can negotiate.
+
+Set the host, TLS port and CA file for your running server. This example
+assumes the endpoint accepts the hybrid group and permits `PING`. If Redis
+requires authentication, supply your usual `--authenticate` credentials.
+For mutual TLS, add `--cert client.crt --key client.key`. For an endpoint
+that requires SNI, add `--sni "$host"`. The CA file verifies the certificate
+chain. This client does not check the endpoint hostname against the certificate.
+
+```sh
+host=redis.example.com
+port=6380
+ca=/path/to/redis-ca.pem
+
+memtier_benchmark -s "$host" -p "$port" --tls --cacert "$ca" \
+  --tls-protocols TLSv1.3 --tls-groups X25519MLKEM768 \
+  --command=PING -t 1 -c 4 -n 1000 --pipeline 1 --reconnect-interval 1 \
+  --json-out-file hybrid-reconnect.json
+```
+
+This opens a new connection for every request, yielding 4,000 handshake
+observations if all requests succeed without retries. If the endpoint also
+supports classical `X25519`, rerun the same command with `--tls-groups X25519`
+and `--json-out-file classical-reconnect.json`. To measure command performance
+on persistent connections, omit `--reconnect-interval 1` and choose a new
+output filename. Four persistent clients ordinarily produce four handshake
+observations.
+
+Check the `First TLS connection` line in each summary. It should show TLS 1.3,
+the group used for that run and the same cipher suite in both runs. For a
+controlled comparison, use the same endpoint, certificate and workload, and
+configure a single TLS 1.3 suite such as `TLS_AES_128_GCM_SHA256` on the TLS
+terminator where supported. Check the full, resumed and failed handshake
+counts before comparing latency.
+
+### Redis Cluster
+
+For an existing Redis Cluster, use a TLS-enabled primary as the seed. With
+the host, port and CA variables above set for that primary, this example
+measures hybrid TLS pool setup and sends read-only GETs across the cluster.
+
+```sh
+memtier_benchmark -s "$host" -p "$port" --tls --cacert "$ca" \
+  --tls-protocols TLSv1.3 --tls-groups X25519MLKEM768 --cluster-mode \
+  --ratio=0:1 --key-pattern=S:S -t 1 -c 4 -n 1000 --pipeline 1 \
+  --json-out-file cluster-hybrid.json
+```
+
+The client must be able to reach the TLS endpoints advertised by the cluster.
+For a matched classical run, change the group to `X25519` and use a separate
+output file. With three healthy primaries, no replicas and a seed connection
+reused after slot discovery, four clients open **12 TLS connections**. They
+still issue 4,000 GETs in total. Additional shards increase the handshake
+count, and connections to different shards can open concurrently.
+
+### Example measurements
+
+In a separate ARM64 Linux loopback measurement using the default SET/GET mix,
+Redis 8.8.0 and OpenSSL 3.5.7, we observed the following medians across six
+three-second runs per configuration (one worker, four clients, pipeline depth
+one). Each reconnect run recorded at least 6,670 full handshakes. The
+percentile columns are medians of the six run percentiles. [Benchmark details](https://github.com/redis/memtier_benchmark/pull/912)
+
+| TLS 1.3 group | Persistent ops/s | Reconnect ops/s | Reconnect handshake p50 | Reconnect handshake p99 |
+| --- | ---: | ---: | ---: | ---: |
+| X25519 | 201,951 | 2,418 | 1.16 ms | 1.61 ms |
+| X25519MLKEM768 | 203,117 | 2,229 | 1.28 ms | 1.68 ms |
+
+### Reading the handshake summary
+
+TLS handshake latency uses the full `--print-percentiles` list. For example,
+pass `--print-percentiles=50,99,99.9,99.99,100` to memtier. The default
+list gives the following output for a run
+with 400 successful handshakes.
+
+```text
+TLS handshake latency (us): p50 1239, p99 1775, p99.9 N/A, max 2907 (400 observations)
+```
+
+At p99.9, the upper tail is 0.1% of the samples. With 400 handshakes, that
+tail represents 0.4 observations. Memtier reports `N/A` until the sample
+count reaches 1,000. The minimum is 100 for p99, 10,000 for p99.99 and
+100,000 for p99.999. At the minimum, one observation represents the entire
+upper tail. Collect more samples across repeated runs for a stable estimate.
+The summary always includes the longest successful handshake in microseconds,
+even for a single observation. JSON records this as `max_us`, with `null`
+for an empty row. The maximum uses the original timing. A requested p100
+comes from the range-limited HDR histogram and can differ from the raw
+maximum because of histogram rounding or capping.
+
+Every TLS run reports handshake counters and latency in microseconds. Timing
+starts after TCP connects and ends when TLS completes, before Redis setup.
+Full and resumed handshakes contribute latency samples, including those from
+planned reconnects, recovery after connection loss and data verification.
+TLS failures have a separate count. A TCP refusal contributes no TLS attempt.
+A handshake in progress at shutdown counts as unfinished.
+
+### Following reconnects during a run
+
+The summary groups handshake outcomes by elapsed second. Each nonempty
+second includes the full, resumed and failed counts, repeat attempts, and
+latency percentiles for both all successful handshakes and successful
+reconnects alone. A repeat is another TLS attempt by the same memtier
+connection object. The first connection to each newly discovered cluster
+primary contributes an initial handshake. Failed attempts never contribute
+latency samples. Each percentile uses the observation count of its own row.
+
+For example, to see one-second updates while four clients reconnect every
+ten commands, run this against the same TLS endpoint:
+
+```sh
+memtier_benchmark -s "$host" -p "$port" --tls --cacert "$ca" \
+  --tls-protocols TLSv1.3 --tls-groups X25519MLKEM768 --command=PING -t 1 -c 4 \
+  --test-time 30 --reconnect-interval 10 --realtime-latencies \
+  --print-percentiles=50,99,99.9,99.99 --json-out-file reconnect.json
+```
+
+The live TLS rows show the previous complete second. The final summary keeps
+nonempty seconds from a bounded 60-second window ending at the last handshake
+outcome and reports how many earlier outcomes fell outside it. Whole-run
+counts and the aggregate histogram cover the entire process. Interval
+histograms use two significant digits and the aggregate uses three.
+
+JSON stores the requested percentiles under `TLS.handshakes.percentiles_us`,
+using `null` for under-sampled values. The one-second records are in
+`TLS.handshakes.intervals.seconds`, with successful repeat timings under
+`reconnect_latency`. The compressed whole-run HDR histogram is available in
+`TLS.handshakes.latency_us_hdr`.
+The negotiated version, cipher and group describe the first successful
+connection. Older libraries can report the group as `unavailable`. The
+requested list is recorded separately in `configuration.tls_groups`. A single
+literal name gives a strict offer, a colon-separated list permits multiple
+groups, and omitting the option uses library defaults.
+
 ## Crash Reporting
 
 memtier_benchmark includes built-in crash handling that automatically generates detailed bug reports when the program crashes. If you encounter a crash, the tool will print a comprehensive report including:
@@ -923,7 +1065,9 @@ interval. JSON configuration records the interval as `progress_interval`.
 
 ### Sliding-window tail latency
 
-`--realtime-latencies` prints three latency rows per tick: `inst` (each
+TLS runs also show [one-second handshake and reconnect latencies](#following-reconnects-during-a-run).
+
+`--realtime-latencies` prints three command latency rows per tick: `inst` (each
 client's current second), `win<N>s` (every sample completed in the last N
 seconds, set by `--latency-window=N`, default 60, 0 disables, max 3600) and
 `overall` (the whole run). For example, the last 60 seconds' p99.9999:

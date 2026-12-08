@@ -209,52 +209,45 @@ def test_evthread_failure_is_fatal(env):
         env.assertFalse("evthread_use_pthreads() failed" in out.stderr, message=option)
 
 
-def test_bufferevent_creation_failure_fails_connection(env):
+def _check_bufferevent_failure(env, function, legacy_version=None):
     with tempfile.TemporaryDirectory() as directory:
         child_env = _shim_env(env, directory)
-        child_env["MEMTIER_TEST_FAIL_BUFFEREVENT"] = "1"
+        child_env["MEMTIER_TEST_FAIL_BUFFEREVENT"] = function
+        if legacy_version:
+            child_env["MEMTIER_TEST_LIBEVENT_VERSION"] = legacy_version
         rc, stderr, _, _ = _run(env, directory, child_env=child_env)
         marker = _marker(child_env)
-    function = "bufferevent_openssl_socket_new" if env.useTLS else "bufferevent_socket_new"
     env.assertTrue(function in marker, message=marker)
     # An error exit, not a signal (the assert used to abort here).
     env.assertGreater(rc, 0, message=stderr[-2000:])
     env.assertContains("error: " + function + "() failed", stderr)
-    # memtier closed the socket the failed call was given (libevent >= 2.1.9
-    # and plain bufferevents leave it to the caller). A TLS bufferevent on a
-    # real libevent <= 2.1.8 (Rocky Linux 8) may already have closed it, so
-    # memtier leaves it open and says so.
-    runtime = _version_field(_version_line(), "libevent") or ""
+    runtime = legacy_version.split(":")[0] if legacy_version else _version_field(_version_line(), "libevent") or ""
     numbers = [int(part) for part in runtime.split("-")[0].split(".")[:3] if part.isdigit()]
-    if env.useTLS and len(numbers) == 3 and tuple(numbers) < (2, 1, 9):
+    # Only the SSL constructor on libevent <= 2.1.8 may already have closed
+    # the fd. All other failures must close the socket the shim left open.
+    if function == "bufferevent_openssl_socket_new" and len(numbers) == 3 and tuple(numbers) < (2, 1, 9):
         env.assertContains("left open on purpose: libevent " + runtime, stderr)
         env.assertTrue("socket open" in marker, message=marker)
     else:
         env.assertTrue("socket closed" in marker, message=marker)
-    # Standalone aborts the run in prepare; cluster mode retries the
-    # connection and ends the run as failed.
     env.assertTrue("failed to connect" in stderr or "the results of this run are not valid" in stderr,
                    message=stderr[-2000:])
     env.assertFalse("ERROR: AddressSanitizer" in stderr, message=stderr[-4000:])
 
 
+def test_bufferevent_creation_failure_fails_connection(env):
+    # With TLS the TCP stage borrows the socket until a successful connect.
+    # Fail it independently of the SSL stage that then takes ownership.
+    _check_bufferevent_failure(env, "bufferevent_socket_new")
+    if env.useTLS:
+        _check_bufferevent_failure(env, "bufferevent_openssl_socket_new")
+
+
 def test_tls_bufferevent_failure_leaves_socket_on_libevent_2_1_8(env):
-    """On libevent <= 2.1.8 the socket may already be closed by libevent, so
-    memtier leaves it open and says so."""
     if not env.useTLS:
         print("SKIP: needs TLS")
         env.skip()
-    with tempfile.TemporaryDirectory() as directory:
-        child_env = _shim_env(env, directory)
-        child_env["MEMTIER_TEST_FAIL_BUFFEREVENT"] = "1"
-        child_env["MEMTIER_TEST_LIBEVENT_VERSION"] = "2.1.8-fake:0x02010800"
-        rc, stderr, _, _ = _run(env, directory, child_env=child_env)
-        marker = _marker(child_env)
-    env.assertTrue("bufferevent_openssl_socket_new" in marker, message=marker)
-    env.assertGreater(rc, 0, message=stderr[-2000:])
-    env.assertContains("left open on purpose: libevent 2.1.8-fake", stderr)
-    env.assertTrue("socket open" in marker, message=marker)
-    env.assertFalse("ERROR: AddressSanitizer" in stderr, message=stderr[-4000:])
+    _check_bufferevent_failure(env, "bufferevent_openssl_socket_new", legacy_version="2.1.8-fake:0x02010800")
 
 
 def test_crash_report_separates_build_and_runtime_versions(env):

@@ -21,10 +21,10 @@
 // would; anything not enabled below is forwarded to the real library.
 //
 // MEMTIER_TEST_FAIL_EVTHREAD=1       evthread_use_pthreads() returns -1.
-// MEMTIER_TEST_FAIL_BUFFEREVENT=1    bufferevent_socket_new() and
-//     bufferevent_openssl_socket_new() return NULL. Like libevent >= 2.1.9,
-//     the failed TLS call frees the SSL (BEV_OPT_CLOSE_ON_FREE) and leaves the
-//     socket open.
+// MEMTIER_TEST_FAIL_BUFFEREVENT=<function>    Only the selected constructor
+//     (bufferevent_socket_new or bufferevent_openssl_socket_new) returns NULL.
+//     Like libevent >= 2.1.9, the failed TLS call frees the SSL when passed
+//     BEV_OPT_CLOSE_ON_FREE and leaves the socket open.
 // MEMTIER_TEST_LIBEVENT_VERSION=<text>:<number>   event_get_version() and
 //     event_get_version_number() report another libevent, e.g.
 //     "2.99.1-fake:0x02630100".
@@ -45,7 +45,8 @@
 
 static int marker_fd = -1;
 static int fail_evthread;
-static int fail_bufferevent;
+static int fail_socket_bufferevent;
+static int fail_ssl_bufferevent;
 static char libevent_text[128];
 static unsigned int libevent_number;
 static char openssl_text[128];
@@ -92,7 +93,8 @@ __attribute__((constructor)) static void read_options(void)
     v = getenv("MEMTIER_TEST_FAIL_EVTHREAD");
     fail_evthread = v != NULL && strcmp(v, "1") == 0;
     v = getenv("MEMTIER_TEST_FAIL_BUFFEREVENT");
-    fail_bufferevent = v != NULL && strcmp(v, "1") == 0;
+    fail_socket_bufferevent = v != NULL && strcmp(v, "bufferevent_socket_new") == 0;
+    fail_ssl_bufferevent = v != NULL && strcmp(v, "bufferevent_openssl_socket_new") == 0;
     unsigned long n = 0;
     if (parse_version("MEMTIER_TEST_LIBEVENT_VERSION", libevent_text, sizeof(libevent_text), &n))
         libevent_number = (unsigned int) n;
@@ -123,7 +125,7 @@ int evthread_use_pthreads(void)
 
 struct bufferevent *bufferevent_socket_new(void *base, int fd, int options)
 {
-    if (fail_bufferevent) {
+    if (fail_socket_bufferevent) {
         mark("bufferevent_socket_new");
         remember_failed_fd(fd);
         return NULL;
@@ -135,7 +137,7 @@ struct bufferevent *bufferevent_socket_new(void *base, int fd, int options)
 
 struct bufferevent *bufferevent_openssl_socket_new(void *base, int fd, void *ssl, int state, int options)
 {
-    if (fail_bufferevent) {
+    if (fail_ssl_bufferevent) {
         mark("bufferevent_openssl_socket_new");
         remember_failed_fd(fd);
         if (options & BEV_OPT_CLOSE_ON_FREE_) {
