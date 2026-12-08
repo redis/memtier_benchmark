@@ -545,61 +545,65 @@ Otherwise:
 
 ## Measuring classical and post-quantum TLS
 
-Use [the comparison script](scripts/compare_tls_groups.py) to measure the cost
-of switching from classical `X25519` to hybrid `X25519MLKEM768` (X25519 plus
-ML-KEM-768). Both runs use TLS 1.3, the same verified RSA certificate and
-`TLS_AES_128_GCM_SHA256`. Only the key exchange changes within each workload.
+### Benchmark an existing TLS endpoint
 
-From the repository root, with a TLS-enabled memtier build, Python 3, and
-`redis-server` and `openssl` on your PATH, run the following command. The
-client and server need OpenSSL with support for both groups (e.g. 3.5+).
-Choose a new directory for the raw JSON results.
+We tested Redis 8.8.0 linked to OpenSSL 3.5.7 with classical
+`X25519` and hybrid `X25519MLKEM768` (X25519 plus ML-KEM-768). Both the
+memtier build and the server's TLS endpoint must support the group being
+tested. If a proxy terminates TLS, its configuration determines which groups
+memtier can negotiate.
+
+Set the host, TLS port and CA file for your running server. This example
+assumes the endpoint accepts the hybrid group and permits `PING`. If Redis
+requires authentication, supply your usual `--authenticate` credentials.
+For mutual TLS, add `--cert client.crt --key client.key`. For an endpoint
+that requires SNI, add `--sni "$host"`.
 
 ```sh
-python3 scripts/compare_tls_groups.py --memtier ./memtier_benchmark \
-  --requests 1000 --output-dir tls-comparison
+host=redis.example.com
+port=6380
+ca=/path/to/redis-ca.pem
+
+memtier_benchmark -s "$host" -p "$port" --tls --cacert "$ca" \
+  --tls-protocols TLSv1.3 --tls-groups X25519MLKEM768 \
+  --command=PING -t 1 -c 4 -n 1000 --pipeline 1 --reconnect-interval 1 \
+  --json-out-file hybrid-reconnect.json
 ```
 
-The script generates a temporary certificate and starts a private TLS-only
-Redis server on loopback for each group. It verifies the negotiated settings
-and checks that offering only the opposite group fails. One worker drives four
-clients at pipeline depth one. Each client sends the specified number of
-`PING` requests in each workload.
+This opens a new connection for every request, yielding 4,000 handshake
+observations if all requests succeed without retries. If the endpoint also
+supports classical `X25519`, rerun the same command with `--tls-groups X25519`
+and `--json-out-file classical-reconnect.json`. To measure command performance
+on persistent connections, omit `--reconnect-interval 1` and choose a new
+output filename. Four persistent clients ordinarily produce four handshake
+observations.
 
-| Workload | What to compare |
-| --- | --- |
-| Persistent connections | Command throughput and latency when many requests share each handshake. |
-| Reconnect after each request | Full-handshake latency and throughput under connection churn. The command rate includes connection setup and Redis work. |
-
-Read the full-handshake count alongside p50, p99 and p99.9 (microseconds).
-Persistent runs yield few handshake samples. Increase the request count in
-the reconnect workload for tail comparisons. Client and server share a host
-in this example, so use measurements from the deployment of interest for
-capacity planning.
+Check the `First TLS connection` line in each summary. It should show TLS 1.3,
+the group used for that run and the same cipher suite in both runs. For a
+controlled comparison, use the same endpoint, certificate and workload, and
+configure a single TLS 1.3 suite such as `TLS_AES_128_GCM_SHA256` on the TLS
+terminator where supported. Check the full, resumed and failed handshake
+counts before comparing latency.
 
 ### Redis Cluster
 
-To compare the cost of opening a connection pool across three Redis Cluster
-primaries, run the following command with a TLS-enabled `redis-cli` on your PATH.
+For an existing Redis Cluster, use a TLS-enabled primary as the seed. With
+the host, port and CA variables above set for that primary, this example
+measures hybrid TLS pool setup and sends read-only GETs across the cluster.
 
 ```sh
-python3 scripts/compare_tls_groups.py --memtier ./memtier_benchmark \
-  --shards 3 --requests 1000 --output-dir tls-comparison-cluster
+memtier_benchmark -s "$host" -p "$port" --tls --cacert "$ca" \
+  --tls-protocols TLSv1.3 --tls-groups X25519MLKEM768 --cluster-mode \
+  --ratio=0:1 --key-pattern=S:S -t 1 -c 4 -n 1000 --pipeline 1 \
+  --json-out-file cluster-hybrid.json
 ```
 
-The cluster workload routes sequential-key GETs across an empty cluster, so
-each GET is a miss. Compare throughput between TLS groups within that
-workload. The script checks each server's GET count and saves those counts
-alongside memtier's raw JSON. Each client sends the same total number of requests
-regardless of shard count.
-
-With a fresh pool and primary-only routing, each logical client opens one
-TLS connection per primary. Four clients on three shards therefore produce
-**12 handshake observations** per group, compared with four on a standalone
-server. The seed is one of the primaries and its connection is reused after
-slot discovery. Connections to different shards can open concurrently, so the
-observation count scales with shard count while the percentile describes one
-handshake. Use the standalone example for per-request reconnects.
+The client must be able to reach the TLS endpoints advertised by the cluster.
+For a matched classical run, change the group to `X25519` and use a separate
+output file. With three healthy primaries, no replicas and a seed connection
+reused after slot discovery, four clients open **12 TLS connections**. They
+still issue 4,000 GETs in total. Additional shards increase the handshake
+count, and connections to different shards can open concurrently.
 
 ### Example measurements
 
@@ -617,8 +621,8 @@ percentile columns are medians of the six run percentiles. [Benchmark details](h
 ### Reading the handshake summary
 
 TLS handshake latency uses the full `--print-percentiles` list. For example,
-request `--print-percentiles=50,99,99.9,99.99,100` with memtier or the
-comparison script. The default list gives the following output for a run
+pass `--print-percentiles=50,99,99.9,99.99,100` to memtier. The default
+list gives the following output for a run
 with 400 successful handshakes.
 
 ```text
