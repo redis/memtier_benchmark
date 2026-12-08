@@ -56,6 +56,24 @@ jobs:
     - name: Check distribution with the default completion directory
       run: make -j2 distcheck
 
+  tls-named-groups:
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+    - uses: actions/checkout@v5
+    - name: Install OpenSSL 3.5 and Redis test dependencies
+      run: |
+        apt-get update
+        apt-get install -y --no-install-recommends build-essential autoconf automake pkg-config libevent-dev libssl-dev zlib1g-dev libpcre2-dev openssl redis-server redis-tools python3
+    - name: Exercise strict classical and hybrid offers
+      run: |
+        autoreconf -if
+        ./configure
+        make -j2
+        python3 tests/check_tls_groups.py
+        python3 scripts/compare_tls_groups.py --memtier ./memtier_benchmark --requests 10 --output-dir tls-comparison
+        python3 scripts/compare_tls_groups.py --memtier ./memtier_benchmark --shards 3 --requests 100 --output-dir tls-cluster-comparison
+
   smoketest-build-distros:
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -815,18 +833,29 @@ jobs:
     steps:
     - uses: actions/checkout@v6
     - name: Install dependencies
-      run: brew install autoconf automake pkg-config cmake openssl@1.1
+      run: brew install autoconf automake pkg-config cmake
+    - name: Build pinned OpenSSL 1.1.1w in an isolated prefix
+      working-directory: ${{ runner.temp }}
+      run: |
+        curl -fLsS --retry 3 -o openssl-1.1.1w.tar.gz https://github.com/openssl/openssl/releases/download/OpenSSL_1_1_1w/openssl-1.1.1w.tar.gz
+        echo 'cf3098950cb4d853ad95c0841f1f9c6d3dc102dccfcacd521d93925208b76ac8  openssl-1.1.1w.tar.gz' | shasum -a 256 -c -
+        tar -xzf openssl-1.1.1w.tar.gz
+        cd openssl-1.1.1w
+        ./config shared no-tests --prefix="$RUNNER_TEMP/openssl-1.1.1w-install"
+        make -j3
+        make install_sw
+        echo "SSL_PREFIX=$RUNNER_TEMP/openssl-1.1.1w-install" >> "$GITHUB_ENV"
     - name: Build libevent against the selected OpenSSL
-      run: bash scripts/build-macos-libevent.sh "$(brew --prefix openssl@1.1)"
+      run: bash scripts/build-macos-libevent.sh "$SSL_PREFIX"
     - name: Build
       run: |
         autoreconf -ivf
-        PKG_CONFIG_PATH="$RUNNER_TEMP/libevent-memtier/lib/pkgconfig:$(brew --prefix openssl@1.1)/lib/pkgconfig" ./configure
+        PKG_CONFIG_PATH="$RUNNER_TEMP/libevent-memtier/lib/pkgconfig:$SSL_PREFIX/lib/pkgconfig" ./configure
         make
     - name: Verify version, libevent, openssl
       run: |
         ./memtier_benchmark --version
-        bash scripts/check-macos-tls-links.sh "$(brew --prefix openssl@1.1)"
+        bash scripts/check-macos-tls-links.sh "$SSL_PREFIX"
     - name: Unit tests
       run: |
         if ! make check; then

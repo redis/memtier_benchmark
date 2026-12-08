@@ -55,6 +55,7 @@ help() {
 
 run_tests() {
 	local title="$1"
+	shift
 	if [[ -n $title ]]; then
 		printf "Running $title:\n\n"
 	fi
@@ -66,7 +67,7 @@ run_tests() {
 
 	cd $ROOT/tests
 
-	local connection_args=()
+	local connection_args=("$@")
 	[[ -n "$REDIS_PORT" ]] && connection_args+=(-p "$REDIS_PORT")
 	[[ -n "$REDIS_PASSWORD" ]] && connection_args+=(--oss_password "$REDIS_PASSWORD")
 	local E=0 out ran
@@ -164,8 +165,19 @@ E=0
 	((E |= $?))
 } || true
 
+# Redis 8.12+ requires an authenticated cluster bus by default. Keep the
+# plaintext cluster tests on loopback; older releases may reject the setting.
+cluster_args=()
+if [[ $TLS != 1 && ( $OSS_CLUSTER == 1 || $OSS_CLUSTER_REPLICAS == 1 ) ]]; then
+	version=$("$REDIS_SERVER" --version) || exit 1
+	if [[ $version =~ v=([0-9]+)\.([0-9]+) ]] &&
+		(( BASH_REMATCH[1] > 8 || (BASH_REMATCH[1] == 8 && BASH_REMATCH[2] >= 12) )); then
+		cluster_args+=(--redis-config-file "$ROOT/tests/loopback-cluster.conf")
+	fi
+fi
+
 [[ $OSS_CLUSTER == 1 ]] && {
-	(ROOT_FOLDER=$ROOT TLS_KEY=$TLS_KEY TLS_CERT=$TLS_CERT TLS_CACERT=$TLS_CACERT MEMTIER_BINARY=$MEMTIER_BINARY RLTEST_ARGS="${RLTEST_ARGS} --env oss-cluster --shards-count $SHARDS" run_tests "tests on OSS cluster")
+	(ROOT_FOLDER=$ROOT TLS_KEY=$TLS_KEY TLS_CERT=$TLS_CERT TLS_CACERT=$TLS_CACERT MEMTIER_BINARY=$MEMTIER_BINARY RLTEST_ARGS="${RLTEST_ARGS} --env oss-cluster --shards-count $SHARDS" run_tests "tests on OSS cluster" "${cluster_args[@]}")
 	((E |= $?))
 } || true
 
@@ -174,7 +186,7 @@ E=0
 # master so that read-preference tests can route traffic to replicas.  The
 # shard count is taken from the SHARDS variable (default: 3).
 [[ $OSS_CLUSTER_REPLICAS == 1 ]] && {
-	(ROOT_FOLDER=$ROOT TLS_KEY=$TLS_KEY TLS_CERT=$TLS_CERT TLS_CACERT=$TLS_CACERT MEMTIER_BINARY=$MEMTIER_BINARY RLTEST_ARGS="${RLTEST_ARGS} --env oss-cluster --shards-count $SHARDS --use-slaves" run_tests "tests on OSS cluster with replicas (read-preference)")
+	(ROOT_FOLDER=$ROOT TLS_KEY=$TLS_KEY TLS_CERT=$TLS_CERT TLS_CACERT=$TLS_CACERT MEMTIER_BINARY=$MEMTIER_BINARY RLTEST_ARGS="${RLTEST_ARGS} --env oss-cluster --shards-count $SHARDS --use-slaves" run_tests "tests on OSS cluster with replicas (read-preference)" "${cluster_args[@]}")
 	((E |= $?))
 } || true
 
