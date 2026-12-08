@@ -2,6 +2,7 @@
 
 import base64
 import json
+import os
 import re
 from pathlib import Path
 import subprocess
@@ -16,7 +17,7 @@ from compare_tls_groups import GROUPS, SUITE, make_certificate, redis_cli, serve
 BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else "./memtier_benchmark").resolve()
 
 
-def run(directory, port, group, *extra, success=True, json_output=True):
+def run(directory, port, group, *extra, success=True, json_output=True, env=None):
     output = directory / "result.json"
     output.unlink(missing_ok=True)
     args = [str(BINARY), "-s", "127.0.0.1", "-p", str(port), "-c", "1", "-t", "1",
@@ -27,7 +28,7 @@ def run(directory, port, group, *extra, success=True, json_output=True):
     if group is not None:
         args += ["--tls-groups", group]
     result = subprocess.run(args + list(extra), cwd=directory, capture_output=True,
-                            text=True, timeout=15)
+                            text=True, timeout=15, env=env)
     assert (result.returncode == 0) == success, result.stderr
     return json.loads(output.read_text()) if output.exists() else {}, result.stderr
 
@@ -153,6 +154,11 @@ def check_recovery(directory, port):
 
 
 def check(directory):
+    policy = directory / "suite-b.cnf"
+    policy.write_text("openssl_conf=init\n[init]\nssl_conf=configs\n[configs]\n"
+                      "system_default=policy\n[policy]\nCipherString=SUITEB128\n")
+    _, error = run(directory, 1, GROUPS[1], success=False, env={**os.environ, "OPENSSL_CONF": str(policy)})
+    assert "Suite B policy overrides --tls-groups" in error, error
     make_certificate(directory)
     for group, other in (GROUPS, GROUPS[::-1]):
         with server(directory, group) as port:

@@ -5614,6 +5614,14 @@ static void print_tls_summary(FILE *out, json_handler *json, const benchmark_con
 static bool configure_tls_groups(SSL_CTX *ctx, const char *names)
 {
 #if defined(SSL_CTX_set1_groups_list) || defined(SSL_CTX_set1_curves_list)
+#if defined(SSL_CTX_set_cert_flags) && defined(SSL_CERT_FLAG_SUITEB_128_LOS)
+    // Suite B overrides the configured groups even when OpenSSL accepts the list.
+    // Setting zero flag bits returns the current flags without changing them.
+    if (SSL_CTX_set_cert_flags(ctx, 0) & SSL_CERT_FLAG_SUITEB_128_LOS) {
+        fprintf(stderr, "error: OpenSSL Suite B policy overrides --tls-groups.\n");
+        return false;
+    }
+#endif
     auto set_groups = [ctx](const char *list) {
 #ifdef SSL_CTX_set1_groups_list
         return SSL_CTX_set1_groups_list(ctx, list);
