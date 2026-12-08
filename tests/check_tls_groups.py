@@ -210,7 +210,7 @@ def check(directory):
             assert "TLS handshake latency (us): p50 N/A, p99 N/A, p99.9 N/A, max N/A (0 observations)" in (directory / "summary.txt").read_text().splitlines()
             data, _ = run(directory, port, f"{other}:{group}")
             assert data["TLS"]["negotiated_group"].upper() == group.upper()
-            for invalid in ("X25519:no_such_group", "?X25519", "default", "-X25519", "X25519:"):
+            for invalid in ("X25519:no_such_group", "?X25519", "default", "DEFAULT_SUITE_B", "X25519:Default_Suite_B", "-X25519", "X25519:"):
                 _, error = run(directory, port, invalid, success=False)
                 assert "invalid or unsupported --tls-groups" in error, error
         data, _ = run(directory, port, group, success=False)

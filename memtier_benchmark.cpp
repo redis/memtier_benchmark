@@ -5629,6 +5629,7 @@ static bool configure_tls_groups(SSL_CTX *ctx, const char *names)
         size_t end = list.find(':', begin);
         std::string name = list.substr(begin, end - begin);
         if (name.empty() || name[0] == '-' || !strcasecmp(name.c_str(), "DEFAULT") ||
+            !strcasecmp(name.c_str(), "DEFAULT_SUITE_B") ||
             name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") !=
                 std::string::npos ||
             set_groups(name.c_str()) != 1) {
