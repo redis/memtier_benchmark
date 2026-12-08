@@ -96,10 +96,27 @@ static bool is_workload_request(request_type type)
 }
 
 #ifdef USE_TLS
+#include <chrono>
 #include <mutex>
+#include "tls_handshake_stats.h"
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include "event2/bufferevent_ssl.h"
+
+static int64_t tls_clock_us()
+{
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+void shard_connection::fail_tls_handshake()
+{
+    if (m_tls_start_us > 0) {
+        m_config->handshakes->record_outcome(false, false, m_tls_attempts > 1, 0);
+        m_tls_start_us = 0;
+    }
+}
+
 #endif
 
 void cluster_client_timer_handler(evutil_socket_t fd, short what, void *ctx)
@@ -408,10 +425,7 @@ shard_connection::~shard_connection()
         m_unix_sockaddr = NULL;
     }
 
-    if (m_bev != NULL) {
-        bufferevent_free(m_bev);
-        m_bev = NULL;
-    }
+    release_event();
 
     if (m_event_timer != NULL) {
         event_free(m_event_timer);
@@ -520,15 +534,27 @@ void shard_connection::deferred_connect_error_handler(evutil_socket_t, short, vo
 }
 #endif
 
-bool shard_connection::setup_event(evutil_socket_t sockfd)
+void shard_connection::release_event()
 {
-#ifdef _WIN32
-    cancel_deferred_connect_error();
-#endif
     if (m_bev) {
         bufferevent_free(m_bev);
         m_bev = NULL;
     }
+#ifdef USE_TLS
+    if (m_tls_pending_fd != -1) {
+        evutil_closesocket(m_tls_pending_fd);
+        m_tls_pending_fd = -1;
+    }
+    m_tls_start_us = 0;
+#endif
+}
+
+bool shard_connection::setup_event(evutil_socket_t sockfd, bool tcp_connected)
+{
+#ifdef _WIN32
+    cancel_deferred_connect_error();
+#endif
+    release_event();
     // Until a new bufferevent exists the protocol has no buffers, rather than
     // the freed ones (also after disconnect()), should creation fail below.
     if (m_protocol != NULL) m_protocol->set_buffers(NULL, NULL);
@@ -544,7 +570,18 @@ bool shard_connection::setup_event(evutil_socket_t sockfd)
     // relies on libevent before 2.1.9 calling the error callback from inside
     // a failing bufferevent_socket_connect(), not later from the loop.
 #ifdef USE_TLS
-    if (m_config->openssl_ctx) {
+    if (m_config->handshakes && !tcp_connected) {
+        // An SSL socket bufferevent can enter OpenSSL before TCP finishes.
+        // Observe transport completion first so refused/slow connects do not
+        // enter the handshake histogram. Never enable application I/O here.
+        m_bev = bufferevent_socket_new(m_event_base, sockfd, 0);
+        if (!m_bev) {
+            benchmark_error_log("error: bufferevent_socket_new() failed; cannot create the TCP connection for TLS.\n");
+            evutil_closesocket(sockfd);
+            return false;
+        }
+        m_tls_pending_fd = sockfd;
+    } else if (m_config->openssl_ctx) {
         SSL *ctx = SSL_new(m_config->openssl_ctx);
         if (ctx == NULL) {
             benchmark_error_log("error: SSL_new() failed; cannot create the TLS connection.\n");
@@ -556,9 +593,15 @@ bool shard_connection::setup_event(evutil_socket_t sockfd)
             SSL_set_tlsext_host_name(ctx, m_config->tls_sni);
         }
 
+        if (m_config->handshakes) {
+            m_tls_start_us = tls_clock_us();
+            ++m_tls_attempts;
+            ++m_config->handshakes->started;
+        }
         m_bev = bufferevent_openssl_socket_new(m_event_base, sockfd, ctx, BUFFEREVENT_SSL_CONNECTING,
                                                BEV_OPT_CLOSE_ON_FREE);
         if (m_bev == NULL) {
+            fail_tls_handshake();
             // Do not free the SSL: libevent >= 2.1.9 already has
             // (BEV_OPT_CLOSE_ON_FREE). Who owns the SSL and the socket on
             // older libevent: see libevent_ssl_failure_socket_is_ours().
@@ -885,8 +928,7 @@ void shard_connection::disconnect()
     cancel_deferred_connect_error();
 #endif
     if (m_bev) {
-        bufferevent_free(m_bev);
-        m_bev = NULL;
+        release_event();
         if (m_protocol != NULL) m_protocol->set_buffers(NULL, NULL);
     }
     // After free, any future bufferevent starts in the default (enabled) state.
@@ -2195,6 +2237,25 @@ void shard_connection::handle_event(short events)
     // to do any I/O from the client::connect() call...
 
     if ((get_connection_state() == conn_in_progress) && (events & BEV_EVENT_CONNECTED)) {
+#ifdef USE_TLS
+        if (m_tls_pending_fd != -1) {
+            evutil_socket_t fd = m_tls_pending_fd;
+            m_tls_pending_fd = -1;
+            if (!setup_event(fd, true)) {
+                attempt_reconnect("TLS setup failed");
+                return;
+            }
+            bufferevent_enable(m_bev, EV_READ | EV_WRITE);
+            return;
+        }
+        if (m_tls_start_us) {
+            auto &stats = *m_config->handshakes;
+            int64_t duration_us = tls_clock_us() - m_tls_start_us;
+            SSL *ssl = bufferevent_openssl_get_ssl(m_bev);
+            stats.record_outcome(true, SSL_session_reused(ssl), m_tls_attempts > 1, duration_us);
+            m_tls_start_us = 0;
+        }
+#endif
         m_connection_state = conn_connected;
         bufferevent_enable(m_bev, EV_READ | EV_WRITE);
         m_bev_paused = false;
@@ -2212,6 +2273,14 @@ void shard_connection::handle_event(short events)
                 if (ssl != NULL) {
                     // SSL_get_version/SSL_get_cipher return stable static strings;
                     // safe to stash on the (shared) config for the JSON output.
+                    const char *name = NULL;
+#if OPENSSL_VERSION_NUMBER >= 0x30200000L && !defined(LIBRESSL_VERSION_NUMBER)
+                    name = SSL_get0_group_name(ssl);
+#elif defined(SSL_get_negotiated_group) && !defined(LIBRESSL_VERSION_NUMBER)
+                    int group = SSL_get_negotiated_group(ssl);
+                    if (group > 0) name = SSL_group_to_name(ssl, group);
+#endif
+                    if (name) m_config->tls_negotiated_group = name;
                     m_config->tls_negotiated_version = SSL_get_version(ssl);
                     m_config->tls_negotiated_cipher = SSL_get_cipher(ssl);
                     fprintf(stderr, "TLS connection established: protocol %s, cipher %s\n",
@@ -2281,7 +2350,8 @@ void shard_connection::handle_event(short events)
         // Only TLS connections have an OpenSSL bufferevent (see setup_event()).
         // libevent 2.2.2 asserts that type in its accessor and, when built with
         // NDEBUG, reads and writes past a plain socket bufferevent instead.
-        if (m_config->openssl_ctx != NULL) {
+        if (m_config->openssl_ctx != NULL && m_tls_pending_fd == -1) {
+            fail_tls_handshake();
             unsigned long sslerr;
             while ((sslerr = bufferevent_get_openssl_error(m_bev))) {
                 // libevent also queues the SSL_get_error() code of the failed
@@ -2328,6 +2398,9 @@ void shard_connection::handle_event(short events)
     }
 
     if (events & BEV_EVENT_EOF) {
+#ifdef USE_TLS
+        fail_tls_handshake();
+#endif
         benchmark_error_log("connection dropped.\n");
         attempt_reconnect("Connection dropped");
         return;
@@ -3069,6 +3142,9 @@ void shard_connection::handle_connection_timeout_event()
         m_connection_timeout_timer = NULL;
     }
 
+#ifdef USE_TLS
+    fail_tls_handshake();
+#endif
     benchmark_error_log("Connection timeout after %u seconds.\n", m_config->connection_timeout);
     attempt_reconnect("Connection timeout");
 }

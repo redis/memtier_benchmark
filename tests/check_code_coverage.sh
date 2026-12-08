@@ -5,8 +5,9 @@ set -euo pipefail
 build_jobs=${JOBS:-2}
 
 # Check the instrumentation itself: the HDR unit makes 4 * 10000 concurrent
-# atomic recordings plus 12 clamping calls. Non-atomic profile counters can
-# undercount these even when the unit passes, or make lcov reject the trace.
+# atomic recordings, 12 clamping calls and 2 successful TLS handshakes.
+# Non-atomic profile counters can undercount these even when the unit passes,
+# or make lcov reject the trace.
 make -j"$build_jobs" hdr_histogram_test
 find . -name '*.gcda' -delete
 ./hdr_histogram_test
@@ -17,13 +18,13 @@ awk -F, '($1 ~ /^FNDA:/ && $2 == "hdr_record_value_capped_atomic") ||
          ($1 ~ /^FNA:/ && $3 == "hdr_record_value_capped_atomic") {
              seen=1
              count=($1 ~ /^FNDA:/ ? substr($1, 6) : $2)
-             if (count != 40012) {
-                 print "Threaded coverage: expected 40012 calls, got " count > "/dev/stderr"
+             if (count != 40014) {
+                 print "Threaded coverage: expected 40014 calls, got " count > "/dev/stderr"
                  bad=1
              }
          }
          END {
-             if (!seen) print "Threaded coverage: missing hdr_record_value_capped_atomic (expected 40012 calls)" > "/dev/stderr"
+             if (!seen) print "Threaded coverage: missing hdr_record_value_capped_atomic (expected 40014 calls)" > "/dev/stderr"
              exit (!seen || bad)
          }' coverage-threaded.info
 

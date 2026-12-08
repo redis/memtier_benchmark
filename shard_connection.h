@@ -401,7 +401,8 @@ private:
     static void deferred_connect_error_handler(evutil_socket_t, short, void *);
     void cancel_deferred_connect_error();
 #endif
-    bool setup_event(evutil_socket_t sockfd);
+    void release_event();
+    bool setup_event(evutil_socket_t sockfd, bool tcp_connected = false);
     evutil_socket_t setup_socket(struct connect_info *addr);
     void set_readable_id();
 
@@ -456,6 +457,14 @@ private:
 
     struct sockaddr_un *m_unix_sockaddr;
     int m_unix_sockaddrlen;
+#ifdef USE_TLS
+    // The TCP-only bufferevent borrows this descriptor until TLS takes ownership.
+    evutil_socket_t m_tls_pending_fd = -1;
+    int64_t m_tls_start_us = 0;
+    uint64_t m_tls_attempts = 0; // Lifetime of this shard connection, across reconnects.
+
+    void fail_tls_handshake();
+#endif
     struct bufferevent *m_bev;
     struct event_base *m_event_base;
     struct event *m_event_timer;

@@ -75,6 +75,7 @@
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/rand.h>
+#include "tls_handshake_stats.h"
 
 #define REDIS_TLS_PROTO_TLSv1 (1 << 0)
 #define REDIS_TLS_PROTO_TLSv1_1 (1 << 1)
@@ -1164,6 +1165,7 @@ static void config_print_to_json(json_handler *jsonhandler, struct benchmark_con
     jsonhandler->write_obj("protocol", "\"%s\"", get_protocol_name(cfg->protocol));
     jsonhandler->write_obj("out_file", "\"%s\"", cfg->out_file);
 #ifdef USE_TLS
+    if (cfg->tls_groups) jsonhandler->write_obj("tls_groups", "\"%s\"", cfg->tls_groups);
     jsonhandler->write_obj("tls", "\"%s\"", cfg->tls ? "true" : "false");
     jsonhandler->write_obj("cert", "\"%s\"", basename_only(cfg->tls_cert).c_str());
     jsonhandler->write_obj("key", "\"%s\"", basename_only(cfg->tls_key).c_str());
@@ -1668,10 +1670,10 @@ static void config_init_defaults(struct benchmark_config *cfg)
     if (!cfg->statsd_run_label) cfg->statsd_run_label = "default";
     if (!cfg->graphite_port) cfg->graphite_port = 8080;
 
-        // Prometheus defaults - bind-addr only matters if --prometheus-port is set.
-        // NULL at parse time means "user didn't pass it" (so the W1 non-loopback
-        // warning never fires on the default); the loopback default is applied here,
-        // after parsing. PLAN.md section 5.
+    // Prometheus defaults - bind-addr only matters if --prometheus-port is set.
+    // NULL at parse time means "user didn't pass it" (so the W1 non-loopback
+    // warning never fires on the default); the loopback default is applied here,
+    // after parsing. PLAN.md section 5.
 #ifdef HAVE_EVHTTP
     if (!cfg->prometheus_bind_addr) cfg->prometheus_bind_addr = "127.0.0.1";
 #endif
@@ -1903,6 +1905,7 @@ static int config_parse_args(int argc, char *argv[], struct benchmark_config *cf
         o_tls_skip_verify,
         o_tls_sni,
         o_tls_protocols,
+        o_tls_groups,
         o_hdr_file_prefix,
         o_rate_limiting,
         o_uri,
@@ -1944,6 +1947,7 @@ static int config_parse_args(int argc, char *argv[], struct benchmark_config *cf
         {"cacert", 1, 0, o_tls_cacert},
         {"tls-skip-verify", 0, 0, o_tls_skip_verify},
         {"sni", 1, 0, o_tls_sni},
+        {"tls-groups", 1, 0, o_tls_groups},
         {"tls-protocols", 1, 0, o_tls_protocols},
 #endif
         {"out-file", 1, 0, 'o'},
@@ -2817,6 +2821,9 @@ static int config_parse_args(int argc, char *argv[], struct benchmark_config *cf
         case o_tls_sni:
             cfg->tls_sni = optarg;
             break;
+        case o_tls_groups:
+            cfg->tls_groups = optarg;
+            break;
         case o_tls_protocols: {
             const char *tls_delimiter = ",";
             char *tls_token = std::strtok(optarg, tls_delimiter);
@@ -3312,6 +3319,7 @@ void usage()
         "      --key=FILE                 Use specified private key for TLS\n"
         "      --cacert=FILE              Use specified CA certs bundle for TLS\n"
         "      --tls-skip-verify          Skip verification of server certificate\n"
+        "      --tls-groups=LIST          Colon-separated TLS named groups (one name for a strict offer)\n"
         "      --tls-protocols            Specify the tls protocol version to use, comma delemited. Use a combination "
         "of 'TLSv1', 'TLSv1.1', 'TLSv1.2' and 'TLSv1.3'.\n"
         "      --sni=STRING               Add an SNI header\n"
@@ -3369,7 +3377,7 @@ void usage()
         "                                 Instantaneous rates describe the most recent sample, not the display "
         "interval.\n"
         "      --print-percentiles        Comma-separated finite percentiles from 0 through 100 for the results "
-        "table (default: 50,99,99.9)\n"
+        "table and TLS handshake statistics (default: 50,99,99.9)\n"
         "      --print-all-runs           When performing multiple test iterations, print and save results for all "
         "iterations\n"
         "      --realtime-latencies       Replace the periodic single-line progress output with a per-tick block: "
@@ -3377,7 +3385,8 @@ void usage()
         "--print-percentiles: inst (each client's current second), win<N>s (sliding window, see --latency-window) "
         "and overall (full run). Each row shows its sample count n; a percentile p with fewer than 100/(100-p) "
         "samples (1M for p99.9999) is not resolved and is marked '*'. Redraws in place on a TTY; appends cleanly "
-        "when stderr is redirected to a file.\n"
+        "when stderr is redirected to a file. TLS runs also show handshake and reconnect latencies in microseconds "
+        "for the previous complete second, with N/A for under-sampled percentiles.\n"
         "      --latency-window=SECS      Sliding-window size for the win<N>s row of --realtime-latencies: "
         "percentiles over every sample completed in the last SECS seconds. Default: 60. Set to 0 to disable the "
         "row. Max: 3600.\n"
@@ -4204,6 +4213,94 @@ static unsigned long long percentile_min_samples(double p)
     return (unsigned long long) llround(fabs(n - candidate) <= err ? candidate : ceil(n));
 }
 
+#ifdef USE_TLS
+struct tls_percentile_result
+{
+    double percentile;
+    std::string label;
+    long long value_us; // -1 when the histogram has too few observations
+
+    std::string text() const { return label + " " + (value_us < 0 ? "N/A" : std::to_string(value_us)); }
+
+    void write(json_handler *json, const char *key) const
+    {
+        if (value_us < 0)
+            json->write_obj(key, "null");
+        else
+            json->write_obj(key, "%lld", value_us);
+    }
+};
+
+// Callers supply a stable HDR snapshot; an empty interval may have no
+// histogram at all. Never turn a missing sample into a latency of zero.
+static std::vector<tls_percentile_result> tls_percentiles(const hdr_histogram *histogram,
+                                                          const std::vector<double> &quantiles)
+{
+    const unsigned long long observations = histogram ? hdr_total_count(histogram) : 0;
+    latency_percentiles query(quantiles);
+    if (observations) query.calculate(histogram);
+
+    std::vector<tls_percentile_result> result;
+    std::set<double> seen;
+    for (size_t i = 0; i < quantiles.size(); ++i) {
+        const double p = quantiles[i] == 0 ? 0 : quantiles[i]; // canonicalize -0
+        if (!seen.insert(p).second) continue;
+        char key[32];
+        snprintf(key, sizeof(key), "p%.15g", p);
+        if (strtod(key + 1, NULL) != p) snprintf(key, sizeof(key), "p%.17g", p);
+        const long long value = observations >= percentile_min_samples(p) ? query.values()[i] : -1;
+        result.push_back({p, key, value});
+    }
+    return result;
+}
+
+static std::string tls_max_text(int64_t max_us)
+{
+    return max_us < 0 ? "max N/A" : "max " + std::to_string(max_us);
+}
+
+static std::vector<std::string> tls_percentile_text(const hdr_histogram *histogram,
+                                                    const std::vector<double> &quantiles)
+{
+    std::vector<std::string> lines;
+    for (const auto &result : tls_percentiles(histogram, quantiles))
+        lines.push_back(result.text());
+    return lines;
+}
+
+static void print_tls_latency(FILE *out, json_handler *json, const std::vector<double> &quantiles,
+                              const hdr_histogram *histogram, int64_t max_us, const char *label)
+{
+    const long long observations = histogram ? hdr_total_count(histogram) : 0;
+    const auto results = tls_percentiles(histogram, quantiles);
+    if (out) {
+        fprintf(out, "%s: ", label);
+        for (size_t i = 0; i < results.size(); ++i) {
+            fprintf(out, "%s%s", i ? ", " : "", results[i].text().c_str());
+        }
+        fprintf(out, "%s%s (%lld observation%s)\n", results.empty() ? "" : ", ", tls_max_text(max_us).c_str(),
+                observations, observations == 1 ? "" : "s");
+    }
+    if (json) {
+        json->write_obj("observations", "%lld", observations);
+        if (max_us < 0)
+            json->write_obj("max_us", "null");
+        else
+            json->write_obj("max_us", "%lld", static_cast<long long>(max_us));
+        json->open_nesting("percentiles_us");
+        for (const auto &result : results)
+            result.write(json, result.label.c_str());
+        json->close_nesting();
+        // Keep the original three top-level keys when those values are requested.
+        for (const auto &result : results) {
+            if (result.percentile == 50) result.write(json, "p50_us");
+            if (result.percentile == 99) result.write(json, "p99_us");
+            if (result.percentile == 99.9) result.write(json, "p99_9_us");
+        }
+    }
+}
+#endif
+
 // Compact sample count for the --realtime-latencies rows: 987, 12.3K, 1.23M.
 // Truncates, so a count just below a threshold never displays as reaching it.
 static void format_sample_count(unsigned long long n, char *buf, size_t len)
@@ -4520,6 +4617,9 @@ run_stats run_benchmark(int run_id, benchmark_config *cfg, object_generator *obj
     const bool live_percentiles_enabled = cfg->realtime_latencies || (cfg->statsd != NULL && cfg->statsd->is_enabled());
     const std::vector<double> &live_quantiles =
         live_percentiles_enabled ? cfg->print_percentiles.quantile_list : no_quantiles;
+#ifdef USE_TLS
+    tls_handshake_interval tls_live_second;
+#endif
     latency_percentiles inst_percentiles(live_quantiles);
     latency_percentiles overall_percentiles(cfg->realtime_latencies ? live_quantiles : no_quantiles);
 
@@ -4966,6 +5066,30 @@ run_stats run_benchmark(int run_id, benchmark_config *cfg, object_generator *obj
                 // append it once to the very last line.
                 if (show_ms) lat_lines.back() += " ms";
 
+#ifdef USE_TLS
+                // The command rows above use milliseconds. TLS uses microseconds and
+                // the last completed monotonic second, including quiet seconds.
+                if (cfg->tls) {
+                    cfg->handshakes->previous_second(tls_live_second);
+                    const std::string second = tls_live_second.elapsed_second >= 0
+                                                   ? " [s=" + std::to_string(tls_live_second.elapsed_second) + "]"
+                                                   : " [awaiting first second]";
+                    auto append_tls_row = [&](const char *name, const hdr_histogram *histogram, int64_t max_us) {
+                        auto entries = tls_percentile_text(histogram, quantiles);
+                        entries.push_back(tls_max_text(max_us));
+                        const long long n = histogram ? hdr_total_count(histogram) : 0;
+                        const std::string label = std::string(tag) + name + second + " n=" + std::to_string(n);
+                        for (size_t j = 0; j < entries.size(); ++j) {
+                            if (j % kPctPerLine == 0) lat_lines.push_back(label);
+                            lat_lines.back() += "  " + entries[j];
+                        }
+                    };
+                    append_tls_row(" TLS handshake (us)", tls_live_second.latency, tls_live_second.max_us);
+                    append_tls_row(" TLS reconnect (us)", tls_live_second.repeat_latency,
+                                   tls_live_second.repeat_max_us);
+                }
+#endif
+
                 size_t total_lines = 1 + lat_lines.size();
                 if (stderr_is_tty && !first_rtl_frame) {
                     // Move cursor up the number of lines we last emitted, then
@@ -5376,6 +5500,161 @@ static void cleanup_openssl_threads(void)
     OPENSSL_free(__openssl_locks);
 }
 #endif
+
+// Called only after worker and verification connections are finished.
+static void print_tls_intervals(FILE *out, json_handler *json, const benchmark_config &cfg)
+{
+    const auto &stats = *cfg.handshakes;
+    const auto first = std::max<int64_t>(0, stats.latest_second - stats.window_seconds + 1);
+    unsigned long long retained = 0;
+    for (auto second = first; second <= stats.latest_second; ++second) {
+        const auto &slot = stats.intervals[second % stats.window_seconds];
+        if (slot.elapsed_second == second) retained += slot.full + slot.resumed + slot.failed;
+    }
+    const auto omitted = stats.full.load() + stats.resumed.load() + stats.failed.load() - retained;
+    fprintf(out,
+            "TLS handshake outcomes by elapsed second (nonempty seconds in the %d s window ending at "
+            "the last outcome; %llu earlier outcomes omitted; 2 significant histogram digits):\n",
+            stats.window_seconds, omitted);
+    if (json) {
+        json->open_nesting("intervals");
+        json->write_obj("window_seconds", "%d", stats.window_seconds);
+        json->write_obj("omitted_outcomes", "%llu", omitted);
+        json->write_obj("histogram_significant_digits", "%d", 2);
+        json->open_nesting("seconds", NESTED_ARRAY);
+    }
+    for (auto second = first; second <= stats.latest_second; ++second) {
+        const auto &slot = stats.intervals[second % stats.window_seconds];
+        if (slot.elapsed_second != second) continue;
+        fprintf(out, "  +%lld s: %llu full, %llu resumed, %llu failed (%llu repeat attempts)\n",
+                static_cast<long long>(second), slot.full, slot.resumed, slot.failed, slot.repeat_attempts);
+        if (json) {
+            json->open_nesting(NULL);
+            json->write_obj("elapsed_second", "%lld", static_cast<long long>(second));
+            json->write_obj("full", "%llu", slot.full);
+            json->write_obj("resumed", "%llu", slot.resumed);
+            json->write_obj("failed", "%llu", slot.failed);
+            json->write_obj("repeat_attempts", "%llu", slot.repeat_attempts);
+        }
+        print_tls_latency(out, json, cfg.print_percentiles.quantile_list, slot.latency, slot.max_us,
+                          "    TLS handshake latency (us)");
+        if (json) json->open_nesting("reconnect_latency");
+        print_tls_latency(out, json, cfg.print_percentiles.quantile_list, slot.repeat_latency, slot.repeat_max_us,
+                          "    TLS reconnect latency (us)");
+        if (json) {
+            json->close_nesting();
+            json->close_nesting();
+        }
+    }
+    if (json) {
+        json->close_nesting();
+        json->close_nesting();
+    }
+    if (stats.interval_histogram_error) {
+        fprintf(stderr, "Failed to allocate a TLS interval histogram\n");
+        g_output_failed = true;
+    }
+}
+
+// Called after the benchmark workers have joined and optional data verification
+// has finished. The histogram covers all successful handshakes in this process.
+static void print_tls_summary(FILE *out, json_handler *json, const benchmark_config &cfg)
+{
+    const tls_handshake_stats &stats = *cfg.handshakes;
+    const auto full = stats.full.load();
+    const auto resumed = stats.resumed.load();
+    const auto failed = stats.failed.load();
+    const auto unfinished = stats.started.load() - full - resumed - failed;
+    fprintf(out, "\nTLS handshakes: %llu full, %llu resumed, %llu failed, %llu unfinished\n", full, resumed, failed,
+            unfinished);
+    fprintf(out, "TLS repeat attempts: %llu outcomes, %llu successful\n", stats.repeat_attempts,
+            stats.successful_repeats);
+    if (json) {
+        json->open_nesting("TLS");
+        json->write_obj("openssl_runtime_version", "\"%s\"", openssl_runtime_version_text());
+    }
+    if (cfg.tls_negotiated_version) {
+        const char *group = cfg.tls_negotiated_group.empty() ? "unavailable" : cfg.tls_negotiated_group.c_str();
+        fprintf(out, "First TLS connection: %s, %s, group %s\n", cfg.tls_negotiated_version, cfg.tls_negotiated_cipher,
+                group);
+        if (json) {
+            json->write_obj("negotiated_version", "\"%s\"", cfg.tls_negotiated_version);
+            json->write_obj("negotiated_cipher", "\"%s\"", cfg.tls_negotiated_cipher);
+            json->write_obj("negotiated_group", "\"%s\"", group);
+        }
+    }
+    if (json) {
+        json->open_nesting("handshakes");
+        json->write_obj("full", "%llu", full);
+        json->write_obj("resumed", "%llu", resumed);
+        json->write_obj("failed", "%llu", failed);
+        json->write_obj("unfinished", "%llu", unfinished);
+        json->write_obj("repeat_attempts", "%llu", stats.repeat_attempts);
+        json->write_obj("successful_repeats", "%llu", stats.successful_repeats);
+    }
+    print_tls_latency(out, json, cfg.print_percentiles.quantile_list, stats.latency, stats.max_us,
+                      "TLS handshake latency (us)");
+    if (json) {
+        char *encoded = NULL;
+        if (hdr_log_encode(stats.latency, &encoded) == 0) {
+            json->write_obj("latency_us_hdr", "\"%s\"", encoded);
+        } else {
+            fprintf(stderr, "Failed to encode TLS handshake histogram\n");
+            g_output_failed = true;
+        }
+        free(encoded);
+    }
+    print_tls_intervals(out, json, cfg);
+    if (json) {
+        json->close_nesting();
+        json->close_nesting();
+    }
+}
+
+static bool configure_tls_groups(SSL_CTX *ctx, const char *names)
+{
+#if defined(SSL_CTX_set1_groups_list) || defined(SSL_CTX_set1_curves_list)
+#if defined(SSL_CTX_set_cert_flags) && defined(SSL_CERT_FLAG_SUITEB_128_LOS)
+    // Suite B overrides the configured groups even when OpenSSL accepts the list.
+    // Setting zero flag bits returns the current flags without changing them.
+    if (SSL_CTX_set_cert_flags(ctx, 0) & SSL_CERT_FLAG_SUITEB_128_LOS) {
+        fprintf(stderr, "error: OpenSSL Suite B policy overrides --tls-groups.\n");
+        return false;
+    }
+#endif
+    auto set_groups = [ctx](const char *list) {
+#ifdef SSL_CTX_set1_groups_list
+        return SSL_CTX_set1_groups_list(ctx, list);
+#else
+        return SSL_CTX_set1_curves_list(ctx, list);
+#endif
+    };
+    // Validate each literal before setting the list. A provider may ignore an
+    // unknown name when it appears alongside a supported group.
+    std::string list(names);
+    size_t begin = 0;
+    for (;;) {
+        size_t end = list.find(':', begin);
+        std::string name = list.substr(begin, end - begin);
+        if (name.empty() || name[0] == '-' || !strcasecmp(name.c_str(), "DEFAULT") ||
+            !strcasecmp(name.c_str(), "DEFAULT_SUITE_B") ||
+            name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") !=
+                std::string::npos ||
+            set_groups(name.c_str()) != 1) {
+            fprintf(stderr, "error: invalid or unsupported --tls-groups name '%s' (%s).\n", name.c_str(),
+                    openssl_runtime_version_text());
+            return false;
+        }
+        if (end == std::string::npos) break;
+        begin = end + 1;
+    }
+    if (set_groups(names) == 1) return true;
+    fprintf(stderr, "error: OpenSSL rejected --tls-groups list '%s'.\n", names);
+#else
+    fprintf(stderr, "error: this build cannot configure --tls-groups.\n");
+#endif
+    return false;
+}
 
 static void init_openssl(void)
 {
@@ -6176,8 +6455,17 @@ int main(int argc, char *argv[])
     }
 
 #ifdef USE_TLS
-    // Initialize OpenSSL only if we're really going to use it.
+    tls_handshake_stats handshake_stats;
+    if (cfg.tls_groups && !cfg.tls) {
+        fprintf(stderr, "error: --tls-groups requires --tls.\n");
+        return 1;
+    }
     if (cfg.tls) {
+        if (!handshake_stats.init()) {
+            fprintf(stderr, "error: could not initialize TLS handshake statistics.\n");
+            return 1;
+        }
+        cfg.handshakes = &handshake_stats;
         init_openssl();
 
 #if OPENSSL_VERSION_NUMBER < 0x10100000L
@@ -6185,6 +6473,15 @@ int main(int argc, char *argv[])
 #else
         cfg.openssl_ctx = SSL_CTX_new(TLS_client_method());
 #endif
+        if (!cfg.openssl_ctx) {
+            fprintf(stderr, "error: could not initialize TLS context.\n");
+            return 1;
+        }
+        if (cfg.tls_groups && !configure_tls_groups(cfg.openssl_ctx, cfg.tls_groups)) {
+            SSL_CTX_free(cfg.openssl_ctx);
+            cleanup_openssl();
+            return 1;
+        }
         SSL_CTX_set_options(cfg.openssl_ctx, SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3);
 
 // Set the outer protocol envelope using min/max version (available since OpenSSL 1.1.0).
@@ -6218,10 +6515,10 @@ int main(int argc, char *argv[])
             if (min_ver) SSL_CTX_set_min_proto_version(cfg.openssl_ctx, min_ver);
             if (max_ver) SSL_CTX_set_max_proto_version(cfg.openssl_ctx, max_ver);
 
-                // Gap-mask: explicitly disable any version inside [min,max] that the user
-                // omitted (e.g. --tls-protocols "tlsv1,tlsv1.2" must not allow tlsv1.1).
-                // Each #ifdef guard ensures the build succeeds on OpenSSL 4.0 where these
-                // constants have been removed.
+            // Gap-mask: explicitly disable any version inside [min,max] that the user
+            // omitted (e.g. --tls-protocols "tlsv1,tlsv1.2" must not allow tlsv1.1).
+            // Each #ifdef guard ensures the build succeeds on OpenSSL 4.0 where these
+            // constants have been removed.
 #ifdef SSL_OP_NO_TLSv1
             if (!(cfg.tls_protocols & REDIS_TLS_PROTO_TLSv1)) SSL_CTX_set_options(cfg.openssl_ctx, SSL_OP_NO_TLSv1);
 #endif
@@ -6658,19 +6955,6 @@ int main(int argc, char *argv[])
             jsonhandler->close_nesting();
         }
 
-#ifdef USE_TLS
-        // Record the negotiated TLS protocol/cipher (captured once on the first
-        // handshake during the run; config_print_to_json runs too early to know
-        // it). One object for the whole run, mirroring the single stderr line.
-        if (jsonhandler != NULL && cfg.tls && cfg.tls_negotiated_version != NULL) {
-            jsonhandler->open_nesting("TLS");
-            jsonhandler->write_obj("negotiated_version", "\"%s\"", cfg.tls_negotiated_version);
-            jsonhandler->write_obj("negotiated_cipher", "\"%s\"",
-                                   cfg.tls_negotiated_cipher ? cfg.tls_negotiated_cipher : "");
-            jsonhandler->close_nesting();
-        }
-#endif
-
         // If more than 1 run was used, compute best, worst and average
         // Furthermore, if print_all_runs is enabled we save separate histograms per run.
         // The section names follow --run-count, so JSON keys stay stable; their
@@ -6768,6 +7052,10 @@ int main(int argc, char *argv[])
         delete verify_protocol;
         event_base_free(verify_event_base);
     }
+
+#ifdef USE_TLS
+    if (cfg.tls) print_tls_summary(outfile, jsonhandler, cfg);
+#endif
 
     // A results file that could not be written (disk full, quota, I/O error)
     // fails the run, with one exception: stdout (or an --out-file that is

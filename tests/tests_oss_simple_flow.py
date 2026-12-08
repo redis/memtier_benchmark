@@ -1691,7 +1691,13 @@ def test_duplicate_signal_counts_once(env):
     gracefully: rc 0 and a valid --json-out-file marked Interrupted.
     """
     cases = [("direct-2x-SIGTERM", False, signal.SIGTERM)]
+    timeout_options = []
     if shutil.which("timeout"):
+        # BusyBox timeout has only short options. Keep its original invocation.
+        help_text = subprocess.run(["timeout", "--help"], stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True).stdout
+        if all(flag in help_text for flag in ("--foreground", "--preserve-status", "--kill-after")):
+            timeout_options = ["--foreground", "--preserve-status", "--kill-after=30"]
         cases += [("timeout-group-SIGINT", True, signal.SIGINT), ("timeout-group-SIGTERM", True, signal.SIGTERM)]
     for name, under_timeout, sig in cases:
         benchmark_specs = {"name": env.testName + '-' + name, "args": ['--hide-histogram']}
@@ -1705,7 +1711,12 @@ def test_duplicate_signal_counts_once(env):
 
         args = list(benchmark.args)
         if under_timeout:
-            args = ["timeout", "100"] + args
+            # killpg signals both processes. In foreground mode timeout
+            # forwards the second signal directly to memtier, without
+            # re-signalling itself. On uutils timeout, preserving the child's
+            # status for an external signal requires a kill-after period.
+            # Our own 20 s wait expires before that fallback can fire.
+            args = ["timeout"] + timeout_options + ["100"] + args
         process = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                    start_new_session=True)
         try:
