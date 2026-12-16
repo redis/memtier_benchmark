@@ -34,12 +34,15 @@ following steps:
 ```
 sudo apt install lsb-release curl gpg
 
-curl -fsSL https://packages.redis.io/gpg | sudo gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg
+curl -fsSL https://packages.redis.io/keys/deb | sudo gpg --dearmor --yes -o /usr/share/keyrings/redis-archive-keyring.gpg
 
 echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/redis.list
 
 sudo apt-get update
 ```
+
+The repository signing key has the fingerprint `7D18B3118601AE8E7164060C1DAFBC586C45B649`. To check it:
+`gpg --show-keys /usr/share/keyrings/redis-archive-keyring.gpg`.
 
 Once configured, to install memtier_benchmark use:
 
@@ -53,7 +56,7 @@ Pre-compiled binaries are available for RHEL 8/9/10 compatible distributions
 from the packages.redis.io YUM repository. To configure this repository, use the following steps:
 
 ```
-sudo curl -fsSL https://packages.redis.io/gpg -o /etc/pki/rpm-gpg/redis-archive-keyring.gpg
+sudo curl -fsSL https://packages.redis.io/keys/rpm -o /etc/pki/rpm-gpg/redis-archive-keyring.gpg
 
 sudo tee /etc/yum.repos.d/redis.repo <<'EOF'
 [redis]
@@ -64,6 +67,9 @@ gpgcheck=1
 gpgkey=file:///etc/pki/rpm-gpg/redis-archive-keyring.gpg
 EOF
 ```
+
+The repository signing key has the fingerprint `5DAA5A7FCE7450B903D32E3729433865E9392AB4`. To check it:
+`gpg --show-keys /etc/pki/rpm-gpg/redis-archive-keyring.gpg`.
 
 Once configured, to install memtier_benchmark use:
 
@@ -77,7 +83,7 @@ Amazon Linux 2023 uses a separate repository path because `$releasever` on AL202
 not an `el<n>` value:
 
 ```
-sudo curl -fsSL https://packages.redis.io/gpg -o /etc/pki/rpm-gpg/redis-archive-keyring.gpg
+sudo curl -fsSL https://packages.redis.io/keys/rpm -o /etc/pki/rpm-gpg/redis-archive-keyring.gpg
 
 sudo tee /etc/yum.repos.d/redis.repo <<'EOF'
 [redis]
@@ -89,11 +95,87 @@ gpgkey=file:///etc/pki/rpm-gpg/redis-archive-keyring.gpg
 EOF
 ```
 
+The repository signing key has the fingerprint `5DAA5A7FCE7450B903D32E3729433865E9392AB4`. To check it:
+`gpg --show-keys /etc/pki/rpm-gpg/redis-archive-keyring.gpg`.
+
 Once configured, to install memtier_benchmark use:
 
 ```
 sudo dnf install -y memtier-benchmark
 ```
+
+### Signing key change
+
+The key that used to sign the packages on packages.redis.io has been **compromised and is revoked**:
+
+| | |
+|---|---|
+| Fingerprint | `5431 8FA4 052D 1E61 A6B6  F7BB 5F43 49D6 BF53 AA0C` |
+| Key ID | `5F4349D6BF53AA0C`, installed by rpm as `gpg-pubkey-bf53aa0c` |
+| Downloaded from | `https://packages.redis.io/gpg` |
+
+Since December 16, 2026, the packages.redis.io repositories are signed with new keys, one for
+deb and one for rpm, and all existing package versions were re-signed with them. If you installed
+the old key, remove it. This does not remove or stop any installed package.
+
+On Debian and Ubuntu, find every file that holds the old key:
+
+```
+for f in /usr/share/keyrings/* /etc/apt/keyrings/* /etc/apt/trusted.gpg /etc/apt/trusted.gpg.d/*; do
+  gpg --show-keys "$f" 2>/dev/null | grep -q 54318FA4052D1E61A6B6F7BB5F4349D6BF53AA0C && echo "$f"
+done
+```
+
+Remove each file it prints, except `/etc/apt/trusted.gpg`: for that one, run
+`sudo apt-key del 5F4349D6BF53AA0C`.
+
+On RHEL, Rocky Linux, AlmaLinux and Amazon Linux 2023:
+
+```
+sudo rpm -e gpg-pubkey-bf53aa0c
+```
+
+If rpm answers `package gpg-pubkey-bf53aa0c is not installed`, the key was not imported on this system.
+
+Then proceed with the installation above for
+[Debian and Ubuntu](#installing-on-debian-and-ubuntu),
+[RHEL, Rocky Linux, and AlmaLinux](#installing-on-rhel-rocky-linux-and-almalinux) or
+[Amazon Linux 2023](#installing-on-amazon-linux-2023). It installs the new key and replaces the
+old repository file. In Dockerfiles and scripts, replace `https://packages.redis.io/gpg` with
+`https://packages.redis.io/keys/deb` or `https://packages.redis.io/keys/rpm`.
+
+#### Typical errors while the old key is still configured
+
+apt with gpgv:
+
+```
+W: GPG error: https://packages.redis.io/deb jammy InRelease: The following signatures couldn't be verified because the public key is not available: NO_PUBKEY 1DAFBC586C45B649
+E: The repository 'https://packages.redis.io/deb jammy InRelease' is not signed.
+```
+
+apt with sqv (Debian 13 and newer):
+
+```
+W: OpenPGP signature verification failed: https://packages.redis.io/deb trixie InRelease: Sub-process /usr/bin/sqv returned an error code (1), error message is: Missing key 7D18B3118601AE8E7164060C1DAFBC586C45B649, which is needed to verify signature.
+E: The repository 'https://packages.redis.io/deb trixie InRelease' is not signed.
+```
+
+dnf, when the new key is not imported:
+
+```
+warning: /var/cache/dnf/.../memtier-benchmark-2.6.2-1.el9.x86_64.rpm: Header V4 RSA/SHA512 Signature, key ID e9392ab4: NOKEY
+Public key for memtier-benchmark-2.6.2-1.el9.x86_64.rpm is not installed
+Error: GPG check FAILED
+```
+
+dnf, when the repository file still points to the old key:
+
+```
+The GPG keys listed for the "Redis" repository are already installed but they are not correct for this package.
+Check that the correct key URLs are configured for this repository.
+```
+
+In all cases, remove the old key and install as described above.
 
 ### Installing on MacOS
 
