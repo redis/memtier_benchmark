@@ -1,0 +1,16 @@
+name: Install Redis test tools
+description: Use the TLS-enabled Redis binaries built by this workflow run
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        name: redis-test-tools
+        path: ${{ runner.temp }}/redis-test-tools
+    - shell: bash
+      run: |
+        bin="$RUNNER_TEMP/redis-test-tools"
+        chmod +x "$bin/redis-server" "$bin/redis-cli"
+        "$bin/redis-server" --version
+        "$bin/redis-cli" --version
+        echo "$bin" >> "$GITHUB_PATH"

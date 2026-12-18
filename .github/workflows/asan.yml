@@ -32,6 +32,9 @@ permissions:
   contents: read
 
 jobs:
+  test-redis:
+    uses: ./.github/workflows/test-redis.yml
+
   build-asan:
     runs-on: ubuntu-latest
     name: Build with ASAN
@@ -96,7 +99,7 @@ jobs:
         retention-days: 1
 
   test-asan:
-    needs: build-asan
+    needs: [build-asan, test-redis]
     strategy:
       fail-fast: false
       matrix:
@@ -212,10 +215,7 @@ jobs:
       run: ./utils/install_test_requirements.sh
 
     - name: Install Redis
-      run: |
-        # Use the runner distribution’s signed packages for the test server.
-        ./utils/apt_install.sh -y redis-server redis-tools
-        sudo service redis-server stop
+      uses: ./.github/actions/install-test-redis
 
     - name: Increase connection limit
       run: |

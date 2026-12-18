@@ -23,6 +23,12 @@ permissions:
   contents: read
 
 jobs:
+  test-redis:
+    if: >-
+      github.event_name != 'pull_request' ||
+      contains(github.event.pull_request.labels.*.name, 'run-soak')
+    uses: ./.github/workflows/test-redis.yml
+
   build:
     # On pull_request: only fire when the PR carries the `run-soak` label.
     # On schedule / workflow_dispatch: always fire.
@@ -49,7 +55,9 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: .apt-helper
-          sparse-checkout: utils/apt_install.sh
+          sparse-checkout: |
+            utils/apt_install.sh
+            .github/actions/install-test-redis/action.yml
           sparse-checkout-cone-mode: false
 
       - name: Install build dependencies
@@ -74,7 +82,7 @@ jobs:
           retention-days: 2
 
   soak:
-    needs: build
+    needs: [build, test-redis]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -104,7 +112,9 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: .apt-helper
-          sparse-checkout: utils/apt_install.sh
+          sparse-checkout: |
+            utils/apt_install.sh
+            .github/actions/install-test-redis/action.yml
           sparse-checkout-cone-mode: false
 
       - name: Download memtier binary
@@ -136,10 +146,7 @@ jobs:
           fi
 
       - name: Install Redis
-        run: |
-          # Use the runner distribution’s signed packages for the test server.
-          ./.apt-helper/utils/apt_install.sh -y redis-server redis-tools
-          sudo service redis-server stop || true
+        uses: ./.apt-helper/.github/actions/install-test-redis
 
       - name: Tune kernel for soak workloads
         # `ulimit` set here is scoped to this step's shell only; GitHub

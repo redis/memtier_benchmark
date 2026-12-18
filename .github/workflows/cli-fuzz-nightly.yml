@@ -31,10 +31,14 @@ permissions:
   contents: read
 
 jobs:
-  cli-fuzz:
+  test-redis:
     if: >-
       github.event_name != 'pull_request' ||
       contains(github.event.pull_request.labels.*.name, 'run-cli-fuzz')
+    uses: ./.github/workflows/test-redis.yml
+
+  cli-fuzz:
+    needs: test-redis
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -57,7 +61,9 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: .apt-helper
-          sparse-checkout: utils/apt_install.sh
+          sparse-checkout: |
+            utils/apt_install.sh
+            .github/actions/install-test-redis/action.yml
           sparse-checkout-cone-mode: false
 
       - name: Install build dependencies
@@ -89,10 +95,7 @@ jobs:
           fi
 
       - name: Install Redis
-        run: |
-          # Use the runner distribution’s signed packages for the test server.
-          ./.apt-helper/utils/apt_install.sh -y redis-server redis-tools
-          sudo service redis-server stop || true
+        uses: ./.apt-helper/.github/actions/install-test-redis
 
       - name: Start local Redis
         run: |

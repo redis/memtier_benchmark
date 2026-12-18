@@ -32,6 +32,9 @@ permissions:
   contents: read
 
 jobs:
+  test-redis:
+    uses: ./.github/workflows/test-redis.yml
+
   build-ubsan:
     runs-on: ubuntu-latest
     name: Build with UBSan
@@ -92,7 +95,7 @@ jobs:
         retention-days: 1
 
   test-ubsan:
-    needs: build-ubsan
+    needs: [build-ubsan, test-redis]
     strategy:
       fail-fast: false
       matrix:
@@ -208,10 +211,7 @@ jobs:
       run: ./utils/install_test_requirements.sh
 
     - name: Install Redis
-      run: |
-        # Use the runner distribution’s signed packages for the test server.
-        ./utils/apt_install.sh -y redis-server redis-tools
-        sudo service redis-server stop
+      uses: ./.github/actions/install-test-redis
 
     - name: Increase connection limit
       run: |

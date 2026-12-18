@@ -22,6 +22,9 @@ permissions:
   contents: read
 
 jobs:
+  test-redis:
+    uses: ./.github/workflows/test-redis.yml
+
   prefix-install-distcheck:
     runs-on: ubuntu-latest
     name: Non-root prefix install and distcheck
@@ -301,7 +304,7 @@ jobs:
         ./memtier_benchmark --version
         ldd ./memtier_benchmark | grep libevent
 
-  # The cluster failover suite needs Redis 7 (CLUSTER ADDSLOTSRANGE).
+  # Keep the binary and its consumers on the same runner image.
   build-ubuntu:
     strategy:
       matrix:
@@ -325,7 +328,7 @@ jobs:
         retention-days: 1
 
   test-ubuntu:
-    needs: build-ubuntu
+    needs: [build-ubuntu, test-redis]
     strategy:
       fail-fast: false
       matrix:
@@ -435,10 +438,7 @@ jobs:
       run: ./utils/install_test_requirements.sh
 
     - name: Install Redis
-      run: |
-        # Use the runner distribution’s signed packages for the test server.
-        ./utils/apt_install.sh -y redis-server redis-tools
-        sudo service redis-server stop
+      uses: ./.github/actions/install-test-redis
 
     - name: Increase connection limit
       run: |
@@ -489,7 +489,7 @@ jobs:
         retention-days: 7
 
   test-statsd:
-    needs: build-ubuntu
+    needs: [build-ubuntu, test-redis]
     runs-on: ubuntu-24.04
     name: "StatsD: docker-compose Integration"
     steps:
@@ -520,10 +520,7 @@ jobs:
       run: ./utils/install_test_requirements.sh
 
     - name: Install Redis
-      run: |
-        # Use the runner distribution’s signed packages for the test server.
-        ./utils/apt_install.sh -y redis-server redis-tools
-        sudo service redis-server stop
+      uses: ./.github/actions/install-test-redis
 
     - name: Wait for Graphite to be ready
       run: |
@@ -590,8 +587,9 @@ jobs:
         bash "$GITHUB_WORKSPACE/tests/check_code_coverage.sh"
 
   coverage-shards:
+    needs: test-redis
     name: Coverage shard ${{ matrix.shard }}/8
-    # CLIENT PAUSE WRITE needs newer Redis. Keep lcov 1 in coverage-toolchains.
+    # Use matching lcov versions for capture and merge. Keep lcov 1 in coverage-toolchains.
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -623,10 +621,7 @@ jobs:
       run: ./utils/install_test_requirements.sh
 
     - name: Install Redis
-      run: |
-        # Use the runner distribution’s signed packages for the test server.
-        ./utils/apt_install.sh -y redis-server redis-tools
-        sudo service redis-server stop
+      uses: ./.github/actions/install-test-redis
 
     - name: Increase connection limit
       run: |
