@@ -15,10 +15,24 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      # The build script pins both the Redis version and the tarball SHA-256.
+      # Include the entire recipe so TLS and compiler flag changes invalidate it too.
+      - name: Cache Redis test binaries
+        id: redis-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/redis-test-tools
+          key: redis-tls-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('utils/build_test_redis.sh') }}
       - name: Install build dependencies
+        if: steps.redis-cache.outputs.cache-hit != 'true'
         run: ./utils/apt_install.sh -y build-essential libssl-dev
       - name: Build Redis with TLS
+        if: steps.redis-cache.outputs.cache-hit != 'true'
         run: ./utils/build_test_redis.sh
+      - name: Verify Redis test binaries
+        run: |
+          "$RUNNER_TEMP/redis-test-tools/redis-server" --version
+          "$RUNNER_TEMP/redis-test-tools/redis-cli" --version
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: redis-test-tools
