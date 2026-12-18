@@ -31,11 +31,15 @@ permissions:
   contents: read
 
 jobs:
-  cli-fuzz:
+  test-redis:
     if: >-
       github.event_name != 'pull_request' ||
       contains(github.event.pull_request.labels.*.name, 'run-cli-fuzz')
-    runs-on: ubuntu-22.04
+    uses: ./.github/workflows/test-redis.yml
+
+  cli-fuzz:
+    needs: test-redis
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -57,7 +61,9 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: .apt-helper
-          sparse-checkout: utils/apt_install.sh
+          sparse-checkout: |
+            utils/apt_install.sh
+            .github/actions/install-test-redis/action.yml
           sparse-checkout-cone-mode: false
 
       - name: Install build dependencies
@@ -89,14 +95,7 @@ jobs:
           fi
 
       - name: Install Redis
-        run: |
-          curl -fsSL https://packages.redis.io/gpg | \
-            sudo gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] \
-            https://packages.redis.io/deb $(lsb_release -cs) main" | \
-            sudo tee /etc/apt/sources.list.d/redis.list
-          ./.apt-helper/utils/apt_install.sh -y redis
-          sudo service redis-server stop || true
+        uses: ./.apt-helper/.github/actions/install-test-redis
 
       - name: Start local Redis
         run: |

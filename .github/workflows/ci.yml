@@ -22,6 +22,9 @@ permissions:
   contents: read
 
 jobs:
+  test-redis:
+    uses: ./.github/workflows/test-redis.yml
+
   prefix-install-distcheck:
     runs-on: ubuntu-latest
     name: Non-root prefix install and distcheck
@@ -301,10 +304,11 @@ jobs:
         ./memtier_benchmark --version
         ldd ./memtier_benchmark | grep libevent
 
+  # Keep the binary and its consumers on the same runner image.
   build-ubuntu:
     strategy:
       matrix:
-        platform: [ubuntu-22.04]
+        platform: [ubuntu-24.04]
     runs-on: ${{ matrix.platform }}
     steps:
     - uses: actions/checkout@v6
@@ -324,11 +328,11 @@ jobs:
         retention-days: 1
 
   test-ubuntu:
-    needs: build-ubuntu
+    needs: [build-ubuntu, test-redis]
     strategy:
       fail-fast: false
       matrix:
-        platform: [ubuntu-22.04]
+        platform: [ubuntu-24.04]
         test-config:
           - name: "Single Endpoint: TCP Plaintext"
             env: { OSS_STANDALONE: "1", OSS_CLUSTER: "0", TLS: "0", VERBOSE: "1", PARALLELISM: "2" }
@@ -434,11 +438,7 @@ jobs:
       run: ./utils/install_test_requirements.sh
 
     - name: Install Redis
-      run: |
-        curl -fsSL https://packages.redis.io/gpg | sudo gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg
-        echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/redis.list
-        ./utils/apt_install.sh redis
-        sudo service redis-server stop
+      uses: ./.github/actions/install-test-redis
 
     - name: Increase connection limit
       run: |
@@ -489,8 +489,8 @@ jobs:
         retention-days: 7
 
   test-statsd:
-    needs: build-ubuntu
-    runs-on: ubuntu-22.04
+    needs: [build-ubuntu, test-redis]
+    runs-on: ubuntu-24.04
     name: "StatsD: docker-compose Integration"
     steps:
     - uses: actions/checkout@v6
@@ -498,7 +498,7 @@ jobs:
     - name: Download build artifact
       uses: actions/download-artifact@v8
       with:
-        name: memtier-build-ubuntu-22.04
+        name: memtier-build-ubuntu-24.04
 
     - name: Restore executable permissions
       run: chmod +x memtier_benchmark
@@ -520,11 +520,7 @@ jobs:
       run: ./utils/install_test_requirements.sh
 
     - name: Install Redis
-      run: |
-        curl -fsSL https://packages.redis.io/gpg | sudo gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg
-        echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/redis.list
-        ./utils/apt_install.sh redis
-        sudo service redis-server stop
+      uses: ./.github/actions/install-test-redis
 
     - name: Wait for Graphite to be ready
       run: |
@@ -591,9 +587,10 @@ jobs:
         bash "$GITHUB_WORKSPACE/tests/check_code_coverage.sh"
 
   coverage-shards:
+    needs: test-redis
     name: Coverage shard ${{ matrix.shard }}/8
-    # Retain the lcov 1 baseline; coverage-toolchains also exercises lcov 2.
-    runs-on: ubuntu-22.04
+    # Use matching lcov versions for capture and merge. Keep lcov 1 in coverage-toolchains.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -624,11 +621,7 @@ jobs:
       run: ./utils/install_test_requirements.sh
 
     - name: Install Redis
-      run: |
-        curl -fsSL https://packages.redis.io/gpg | sudo gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg
-        echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/redis.list
-        ./utils/apt_install.sh redis
-        sudo service redis-server stop
+      uses: ./.github/actions/install-test-redis
 
     - name: Increase connection limit
       run: |
@@ -672,7 +665,7 @@ jobs:
     needs: coverage-shards
     # Keep the existing check name and explicitly fail if any shard failed.
     if: always()
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
     - name: Require every coverage shard to pass
       env:
@@ -706,10 +699,6 @@ jobs:
         name: coverage-merged
         path: coverage.info
         if-no-files-found: error
-
-    - name: Publish code coverage
-      run: |
-        bash <(curl -s https://codecov.io/bash) -f coverage.info || echo "Codecov did not collect coverage reports"
 
   build-alpine:
     runs-on: ubuntu-latest

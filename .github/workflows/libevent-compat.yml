@@ -40,6 +40,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  test-redis:
+    uses: ./.github/workflows/test-redis.yml
+
   plan:
     runs-on: ubuntu-24.04
     outputs:
@@ -131,7 +134,7 @@ jobs:
           cat "$GITHUB_OUTPUT"
 
   compat:
-    needs: plan
+    needs: [plan, test-redis]
     name: libevent-compat (${{ matrix.track }}, ${{ matrix.cell }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -234,11 +237,7 @@ jobs:
       # Same Redis source as ci.yml.
       - name: Install Redis
         if: matrix.topology != 'build'
-        run: |
-          curl -fsSL https://packages.redis.io/gpg | sudo gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/redis.list
-          ./utils/apt_install.sh redis
-          sudo service redis-server stop
+        uses: ./.github/actions/install-test-redis
 
       - name: Shorten TCP TIME_WAIT
         if: matrix.topology != 'build'

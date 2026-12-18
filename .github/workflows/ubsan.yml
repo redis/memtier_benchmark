@@ -32,6 +32,9 @@ permissions:
   contents: read
 
 jobs:
+  test-redis:
+    uses: ./.github/workflows/test-redis.yml
+
   build-ubsan:
     runs-on: ubuntu-latest
     name: Build with UBSan
@@ -92,7 +95,7 @@ jobs:
         retention-days: 1
 
   test-ubsan:
-    needs: build-ubsan
+    needs: [build-ubsan, test-redis]
     strategy:
       fail-fast: false
       matrix:
@@ -208,11 +211,7 @@ jobs:
       run: ./utils/install_test_requirements.sh
 
     - name: Install Redis
-      run: |
-        curl -fsSL https://packages.redis.io/gpg | sudo gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg
-        echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/redis.list
-        ./utils/apt_install.sh redis
-        sudo service redis-server stop
+      uses: ./.github/actions/install-test-redis
 
     - name: Increase connection limit
       run: |
