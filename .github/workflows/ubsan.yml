@@ -209,9 +209,8 @@ jobs:
 
     - name: Install Redis
       run: |
-        curl -fsSL https://packages.redis.io/gpg | sudo gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg
-        echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/redis.list
-        ./utils/apt_install.sh redis
+        # Use the runner distribution’s signed packages for the test server.
+        ./utils/apt_install.sh -y redis-server redis-tools
         sudo service redis-server stop
 
     - name: Increase connection limit
