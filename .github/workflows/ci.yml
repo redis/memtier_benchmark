@@ -301,10 +301,11 @@ jobs:
         ./memtier_benchmark --version
         ldd ./memtier_benchmark | grep libevent
 
+  # The cluster failover suite needs Redis 7 (CLUSTER ADDSLOTSRANGE).
   build-ubuntu:
     strategy:
       matrix:
-        platform: [ubuntu-22.04]
+        platform: [ubuntu-24.04]
     runs-on: ${{ matrix.platform }}
     steps:
     - uses: actions/checkout@v6
@@ -328,7 +329,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [ubuntu-22.04]
+        platform: [ubuntu-24.04]
         test-config:
           - name: "Single Endpoint: TCP Plaintext"
             env: { OSS_STANDALONE: "1", OSS_CLUSTER: "0", TLS: "0", VERBOSE: "1", PARALLELISM: "2" }
@@ -489,7 +490,7 @@ jobs:
 
   test-statsd:
     needs: build-ubuntu
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     name: "StatsD: docker-compose Integration"
     steps:
     - uses: actions/checkout@v6
@@ -497,7 +498,7 @@ jobs:
     - name: Download build artifact
       uses: actions/download-artifact@v8
       with:
-        name: memtier-build-ubuntu-22.04
+        name: memtier-build-ubuntu-24.04
 
     - name: Restore executable permissions
       run: chmod +x memtier_benchmark
