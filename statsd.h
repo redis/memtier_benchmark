@@ -40,7 +40,9 @@ class statsd_client
 private:
     evutil_socket_t m_socket;
     struct sockaddr_in m_server_addr;
-    char m_prefix[256];
+    // "<prefix>.<run_label>." with the prefix up to 255 chars (init()'s
+    // sanitized_prefix[256]) and the label up to 127 (m_run_label), plus the NUL.
+    char m_prefix[256 + 128 + 1];
     char m_run_label[128];
     char m_graphite_host[256];
     unsigned short m_graphite_port;

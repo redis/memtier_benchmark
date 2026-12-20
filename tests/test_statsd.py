@@ -394,6 +394,67 @@ def test_statsd_prefix_and_label(env):
 
 
 # ---------------------------------------------------------------------------
+# Test: a long prefix and run-label are not truncated
+# ---------------------------------------------------------------------------
+
+def test_statsd_long_prefix_and_label(env):
+    """
+    The prefix may be up to 255 characters and the run-label up to 127, so
+    "<prefix>.<run_label>." can be 384 characters. It used to be built into a
+    256-byte buffer and silently truncated, dropping the run-label: runs with
+    different labels then reported under the same metric names.
+    """
+    server = MockStatsdServer()
+    if not server.start():
+        _skip(env, "could not bind UDP socket for mock StatsD server")
+        return
+
+    test_dir = tempfile.mkdtemp()
+    try:
+        long_prefix = "p" * 250
+        long_label = "l" * 120
+
+        extra_args = [
+            "--statsd-host=127.0.0.1",
+            f"--statsd-port={server.port}",
+            f"--statsd-prefix={long_prefix}",
+            f"--statsd-run-label={long_label}",
+        ]
+
+        benchmark = _build_benchmark(env, test_dir, extra_args)
+        ok = benchmark.run()
+
+        time.sleep(0.3)
+        server.stop()
+
+        if not ok:
+            env.assertTrue(
+                False,
+                message="statsd hard-fail: memtier_benchmark exited with non-zero status",
+            )
+            return
+
+        received = server.get_metrics()
+        if not received:
+            env.assertTrue(
+                False,
+                message="statsd hard-fail: no StatsD datagrams received",
+            )
+            return
+
+        expected_prefix = f"{long_prefix}.{long_label}."
+        non_matching = [m for m in received if not m.startswith(expected_prefix)]
+        env.assertEqual(
+            len(non_matching), 0,
+            message=f"Metrics without the full prefix and label: {non_matching[:3]}"
+        )
+
+    finally:
+        server.stop()
+        shutil.rmtree(test_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
 # Test: no metrics when --statsd-host is omitted (default behaviour)
 # ---------------------------------------------------------------------------
 
